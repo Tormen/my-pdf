@@ -1,0 +1,2800 @@
+#!/usr/bin/env -S python3 -I -S
+"""my-pdf -- a PDF's pages in the terminal: view them, and (later units)
+reorder, split, join, rename, trash and print them. Standalone, and as a
+module other tools embed: my-docs' `sort` shows its page through it.
+
+SPEED first: the first page visible, its keys working, as early as possible
+-- this file imports only what that needs, the page is drawn once at the
+window's size straight into memory (mutool), and the pages beside it are
+drawn behind the one shown. `my-pdf --help` says how to drive it.
+
+One file, in this order:
+  1. output, errors, config
+  2. the terminal that draws pictures: py/my-term's my_term, reached here
+  3. the column beside the page
+  4. drawing a page: mutool, the margin, PNG
+  5. the pane: a page on screen, zoomed and panned -- what hosts embed
+  6. the viewer, the command line, main
+  7. --run-tests
+
+Python 3.9 grammar and the standard library only; -I keeps PYTHONPATH and
+the user's site out, -S skips site.
+"""
+from __future__ import annotations
+
+import os
+import signal
+
+
+def _interrupted_while_starting(_signum: int, _frame: object) -> None:
+    """Ctrl-C while the module still loads: one line and rc 130, never a
+    traceback; the __main__ block hands SIGINT back to Python before main."""
+    os.write(2, b"my-pdf: interrupted (Ctrl-C) while starting -- nothing ran\n")
+    os._exit(130)
+
+
+if __name__ == "__main__":                        # as a module, the host's own handler stays
+    signal.signal(signal.SIGINT, _interrupted_while_starting)
+
+import dataclasses
+import io
+import re
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Callable, Final, Mapping, NoReturn, Protocol, Sequence
+
+if TYPE_CHECKING:
+    from my_term import Terminal
+
+SCRIPT_NAME: Final = "my-pdf"
+SCRIPT_VERSION: Final = "0.1"
+API: Final = 3                    # the interface hosts embed (Pane, Column, ColumnAt, PAGE_KEYS): a host checks it
+SITE_CONF: Final = "/LINKS/default/site.conf"
+
+
+# --- 1. output, errors, config -----------------------------------------------
+
+class PdfError(Exception):
+    """The tool's one failure: a code naming the source line, and what to know."""
+
+    def __init__(self, code: str, text: str) -> None:
+        super().__init__(f"{code}: {text}")
+        self.code = code
+        self.text = text
+
+
+def err(code: str, text: str) -> NoReturn:
+    raise PdfError(code, text)
+
+
+class Out:
+    """Where every line goes: results on stdout, notes and -V on stderr; -Q
+    silences notes, never an error."""
+
+    def __init__(self) -> None:
+        self.quiet = False
+        self.vrb = False
+        self.dbg_on = False
+
+    def note(self, text: str) -> None:
+        if not self.quiet:
+            print(text, file=sys.stderr, flush=True)
+
+    def error(self, text: str) -> None:
+        print(text, file=sys.stderr, flush=True)
+
+    def result(self, text: str) -> None:
+        print(text, flush=True)
+
+
+OUT = Out()
+_phase = "starting"
+
+
+def phase(what: str) -> None:
+    """What the run is doing now: the Ctrl-C line and a bug's line name it."""
+    global _phase
+    _phase = what
+
+
+DEFAULT_CONFIG: Final = """\
+## my-pdf -- KEY="value" lines, read and never run (my-pdf --help, CONFIG)
+
+## one + or - press zooms by this factor; the most it zooms in
+ZOOM_STEP="1.25"
+ZOOM_MAX="8"
+
+## an arrow press moves this part of what is shown (0.4: two fifths)
+PAN_STEP="0.4"
+
+## columns the text beside the page needs: fewer, and the page is not drawn in
+## the terminal (a host -- my-docs' sort -- then shows Quick Look)
+TEXT_MIN="60"
+
+## the programs: MuPDF's mutool draws the pages (the fastest measured), qpdf
+## counts them and writes them (Homebrew's: brew install mupdf-tools qpdf)
+MUTOOL="/opt/homebrew/bin/mutool"
+QPDF="/opt/homebrew/bin/qpdf"
+
+## what puts a file in the Trash -- the version a change replaced goes there
+## (a bare name is found on PATH; macOS's own is /usr/bin/trash)
+TRASH="trash"
+
+## seconds the print dialog (Preview's) is waited for
+PRINT_TIMEOUT="300"
+"""
+
+
+@dataclass(frozen=True)
+class Settings:
+    """The config, parsed: every value checked once, where it enters."""
+
+    zoom_step: float
+    zoom_max: float
+    pan_step: float
+    text_min: int
+    mutool: str
+    qpdf: str
+    trash: str
+    print_timeout: int = 300
+    files: tuple[str, ...] = ()        # the config files read, in order
+
+
+DEFAULTS: Final = Settings(zoom_step=1.25, zoom_max=8.0, pan_step=0.4, text_min=60,
+                           mutool="/opt/homebrew/bin/mutool", qpdf="/opt/homebrew/bin/qpdf", trash="trash")
+
+
+def _pairs(text: str, where: str) -> dict[str, str]:
+    """KEY="value" lines -- comments and blank lines skipped; anything else an ERROR naming the line."""
+    got: dict[str, str] = {}
+    for n, line in enumerate(text.splitlines(), 1):
+        ln = line.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        m = re.fullmatch(r'([A-Z][A-Z0-9_]*)="([^"]*)"', ln)
+        if m is None:
+            err("001", f"{where}:{n}: '{ln}' -- KEY=\"value\" lines only")
+        got[m.group(1)] = m.group(2)
+    return got
+
+
+def site_conf_text(path: str) -> str | None:
+    """The site file's text, or None when plainly not there; there but not
+    readable raises OSError -- never the neutral fallback (a link to nothing too)."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+    except FileNotFoundError:
+        if os.path.lexists(path):
+            raise
+        return None
+
+
+def _site() -> dict[str, str]:
+    try:
+        text = site_conf_text(SITE_CONF)
+    except OSError as e:
+        err("002", f"{SITE_CONF}: {e.strerror or e} -- the site file is there but cannot be read")
+    return _pairs(text, SITE_CONF) if text is not None else {}
+
+
+def config_files(given: str | None) -> list[str]:
+    """The config files read, in order -- the house's search: $MY_PDF_CONFIG,
+    --config, then the first found of CONFIG_SEARCH_DIR's my-pdf.conf or
+    my-pdf (read there from the trees: CONFIG_OFFER_DIR's, then
+    CONFIG_LOCAL_DIR's, local winning key by key), ~/.my-pdf.conf,
+    /etc/my-pdf.conf, /usr/local/etc/my-pdf.conf. None: the defaults."""
+    env = os.environ.get("MY_PDF_CONFIG")
+    if env or given:
+        return [env or given or ""]
+    site = _site()
+    search = site.get("CONFIG_SEARCH_DIR", "")
+    if search:
+        for name in (f"{SCRIPT_NAME}.conf", SCRIPT_NAME):
+            if os.path.isfile(os.path.join(search, name)):
+                trees = [os.path.join(d, f"{SCRIPT_NAME}.conf") for d in (site.get("CONFIG_OFFER_DIR", ""),
+                                                                        site.get("CONFIG_LOCAL_DIR", "")) if d]
+                return [t for t in trees if os.path.isfile(t)] or [os.path.join(search, name)]
+    for p in (os.path.expanduser(f"~/.{SCRIPT_NAME}.conf"), f"/etc/{SCRIPT_NAME}.conf", f"/usr/local/etc/{SCRIPT_NAME}.conf"):
+        if os.path.isfile(p):
+            return [p]
+    return []
+
+
+def _number(names: Mapping[str, str], key: str, where: str, low: float) -> float:
+    try:
+        v = float(names[key])
+    except ValueError:
+        err("003", f"{where}: {key}=\"{names[key]}\" -- a number")
+    if v < low:
+        err("004", f"{where}: {key}=\"{names[key]}\" -- at least {low:g}")
+    return v
+
+
+def load_settings(given: str | None) -> Settings:
+    """The defaults, then each config file over them, key by key -- an unknown key is an ERROR naming it."""
+    names = _pairs(DEFAULT_CONFIG, "the defaults")
+    files = config_files(given)
+    for f in files:
+        try:
+            text = Path(f).read_text(encoding="utf-8")
+        except OSError as e:
+            err("005", f"{f}: {e.strerror or e}")
+        for k, v in _pairs(text, f).items():
+            if k not in names:
+                err("006", f"{f}: {k} -- no such key ({SCRIPT_NAME} --create-config prints them)")
+            names[k] = v
+    where = files[-1] if files else "the defaults"
+    return Settings(zoom_step=_number(names, "ZOOM_STEP", where, 1.01), zoom_max=_number(names, "ZOOM_MAX", where, 1.0),
+                    pan_step=_number(names, "PAN_STEP", where, 0.01), text_min=int(_number(names, "TEXT_MIN", where, 20)),
+                    mutool=names["MUTOOL"], qpdf=names["QPDF"], trash=names["TRASH"],
+                    print_timeout=int(_number(names, "PRINT_TIMEOUT", where, 1)), files=tuple(files))
+
+
+# --- 2. the terminal that draws pictures: py/my-term's my_term ----------------
+# Which terminal this is and how a picture is drawn in it are my_term's
+# (py/my-term: iTerm2 and ShellFish, directly or inside tmux, by kitty's
+# graphics protocol); this section is the one place that reaches it. It lies
+# beside this file -- a checkout: a link into py/my-term -- or in
+# ../lib/my-pdf -- deployed: a part of this copy (`++my-pdf + my_term.py`) --
+# after every symlink is followed.
+
+MY_TERM: Final = "my_term.py"
+MY_TERM_HOME: Final = "https://github.com/Tormen/my-term"
+
+
+def my_term_file() -> str | None:
+    """Where my_term.py is -- beside this file, else in ../lib/my-pdf -- and
+    importable from: the folder is added at the END of sys.path, so a host
+    that loads this file never has its own modules shadowed. None: neither."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    for d in (here, os.path.join(os.path.dirname(here), "lib", SCRIPT_NAME)):
+        if os.path.isfile(os.path.join(d, MY_TERM)):
+            if d not in sys.path:
+                sys.path.append(d)
+            return os.path.join(d, MY_TERM)
+    return None
+
+
+def terminal() -> Terminal:
+    """The terminal on stdin and stderr -- where the page is drawn -- as
+    my_term.detect() finds it: up to 200 ms when it does not answer. No
+    my_term.py to ask is an ERROR that says where to get it."""
+    if my_term_file() is None:
+        err("007", f"no {MY_TERM} beside {os.path.realpath(__file__)} nor in ../lib/{SCRIPT_NAME} -- "
+                   f"clone my-term ({MY_TERM_HOME}) next to this folder, or put its {MY_TERM} in one of the two")
+    import my_term
+    return my_term.detect(fd_in=0, fd_out=2)
+
+
+def picture(term: Terminal | None, data: bytes, cols: int, rows: int, up: int, col: int) -> bool:
+    """DATA, a PNG, drawn COLS x ROWS cells over what is on the screen, its
+    top-left cell UP rows above the cursor's row, in column COL; the cursor
+    kept: True. False when it cannot be drawn there (no TERM; inside tmux,
+    the pane's place not found): nothing written. kitty's protocol stretches
+    DATA to the cells -- it must have their shape (frame()). What was
+    written before goes out first, so the cursor is where the caller counts it."""
+    if term is None:
+        return False
+    import my_term                   # terminal() made it importable: TERM came from it
+    sys.stdout.flush()
+    sys.stderr.flush()
+    return my_term.show(term, data, cols, rows, up, col, fd_in=0, fd_out=2)
+
+
+def _screen_size() -> tuple[int, int, int, int]:
+    """The terminal's columns, rows, and its width and height in pixels -- 0
+    where it gives none (tmux passes them on)."""
+    import fcntl
+    import struct
+    import termios
+    rows, cols, xp, yp = struct.unpack("HHHH", fcntl.ioctl(sys.stderr.fileno(), termios.TIOCGWINSZ, b"\0" * 8))
+    return int(cols), int(rows), int(xp), int(yp)
+
+
+def _not_terminal(fd: int) -> str:
+    """What FD is when it is no terminal -- 'a pipe', 'a file', 'a socket',
+    'a device' (/dev/null), 'closed' -- else "": the raw value beside Pane.of's why."""
+    import stat
+    if os.isatty(fd):
+        return ""
+    try:
+        mode = os.fstat(fd).st_mode
+    except OSError:
+        return "closed"
+    kinds = ((stat.S_ISFIFO, "a pipe"), (stat.S_ISREG, "a file"), (stat.S_ISSOCK, "a socket"))
+    return next((name for test, name in kinds if test(mode)), "a device")
+
+
+def no_pictures(term: Terminal) -> str:
+    """Why TERM draws no page (its draws() is False), in a few words with
+    what named it: another terminal than iTerm2 and ShellFish -- its
+    XTVERSION answer, or tmux's name for it, and TERM_PROGRAM where set --,
+    or one of them inside tmux: passthrough off, or not seen to draw
+    through it (my_term's DRAWS_THROUGH_TMUX)."""
+    if term.kind == "other":
+        if term.answer:
+            named = [f"{'tmux names' if term.tmux else 'XTVERSION'} {term.answer!r}"]
+        else:
+            named = ["tmux names no terminal" if term.tmux else "no XTVERSION answer"]
+        program = os.environ.get("TERM_PROGRAM")
+        if program:
+            named.append(f"TERM_PROGRAM={program}")
+        return f"not iTerm2 or ShellFish ({', '.join(named)})"
+    name = "iTerm2" if term.kind == "iterm2" else "ShellFish"
+    if not term.passthrough:
+        return f"{name} inside tmux, passthrough off -- set -g allow-passthrough on"
+    return f"{name} inside tmux: not yet seen to draw through it"
+
+
+@dataclass
+class Seams:
+    """What the tests stand in for: the terminal's size, the picture drawn,
+    what a standard stream is, which terminal it is."""
+
+    screen_size: Callable[[], tuple[int, int, int, int]] = _screen_size
+    not_terminal: Callable[[int], str] = _not_terminal
+    terminal: Callable[[], Terminal] = terminal
+    picture: Callable[[Terminal | None, bytes, int, int, int, int], bool] = picture
+    qlmanage: str = "/usr/bin/qlmanage"          # Quick Look, where the terminal draws no pictures
+    osascript: str = "/usr/bin/osascript"        # the print dialog's script (Preview)
+
+
+SEAMS = Seams()
+
+
+# --- 3. the column beside the page ---------------------------------------------
+
+class Writes(Protocol):
+    """What is written to: a stream, or a Column in front of one."""
+
+    def write(self, s: str, /) -> int: ...
+
+    def flush(self) -> None: ...
+
+
+@dataclass
+class ColumnAt:
+    """Where the text beside the page is written: from terminal column X0
+    (1-based), WIDTH columns, on a screen of ROWS; COL the cursor's column in
+    it, ROW its row on the screen (from 1) -- the page is drawn from there;
+    SCROLLED the lines the screen moved up since the page was last drawn (a
+    newline on its last row moves the page too): the page is drawn again
+    before the next key (Pane.refresh). SAVED: the cursor ESC 7 saved.
+    INDENT: the columns a wrapped line continues in, written as spaces --
+    its rows after the first hold WIDTH - INDENT."""
+
+    x0: int = 1
+    width: int = 80
+    rows: int = 24
+    indent: int = 2
+    col: int = 0
+    row: int = 1
+    scrolled: int = 0
+    saved: tuple[int, int] = (1, 0)
+
+    def newline(self) -> None:
+        """The cursor to the next line's start: a row down, or on the last row the screen a line up."""
+        self.col = 0
+        if self.row >= self.rows:
+            self.scrolled += 1
+        else:
+            self.row += 1
+
+
+def _width(text: str) -> int:
+    """The columns TEXT takes in a terminal: a combining mark none, a wide character two."""
+    import unicodedata
+    return sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in text)
+
+
+_ESC_SEQ: Final = re.compile(r"\x1b(?:\[[0-9;?]*[@-~]|\][^\x07]*\x07|[78])")
+
+
+class Column:
+    """RAW, written so that nothing lands on the page left of AT: a carriage
+    return and a newline go to AT's column, a line longer than its width is
+    wrapped (before the character that does not fit, as a terminal wraps)
+    and goes on INDENT spaces in, a tab is spaces to its next stop of 8,
+    and `clear to the screen's end` clears the column alone. Other escapes pass; the cursor's
+    moves -- a line editor's, a host's ESC[<row>;<col>H -- kept in AT, its row too."""
+
+    def __init__(self, raw: Writes, at: ColumnAt) -> None:
+        self.raw = raw
+        self.at = at
+
+    def write(self, s: str, /) -> int:
+        a, i = self.at, 0
+        out: list[str] = []
+        home = f"\x1b[{a.x0}G"
+        while i < len(s):
+            m = _ESC_SEQ.match(s, i) if s[i] == "\x1b" else None
+            if m is not None:
+                seq, i = m.group(0), m.end()
+                arg, fin = seq[2:-1], seq[-1]
+                csi = seq.startswith("\x1b[")
+                if csi and fin == "J" and arg in ("", "0"):
+                    seq = "\x1b7\x1b[K" + f"\x1b[B{home}\x1b[K" * a.rows + "\x1b8"
+                    a.saved = (a.row, a.col)
+                elif csi and fin in "CD" and (arg.isdigit() or not arg):
+                    a.col = max(0, a.col + (int(arg or "1") if fin == "C" else -int(arg or "1")))
+                elif csi and fin == "G" and (arg.isdigit() or not arg):
+                    a.col = max(0, int(arg or "1") - a.x0)
+                elif csi and fin in "AB" and (arg.isdigit() or not arg):
+                    a.row = min(a.rows, max(1, a.row + (int(arg or "1") if fin == "B" else -int(arg or "1"))))
+                elif csi and fin in "Hf" and re.fullmatch(r"[0-9]*(?:;[0-9]*)?", arg):
+                    r, _, c = arg.partition(";")
+                    a.row, a.col = min(a.rows, max(1, int(r or "1"))), max(0, int(c or "1") - a.x0)
+                elif seq == "\x1b7":
+                    a.saved = (a.row, a.col)
+                elif seq == "\x1b8":
+                    a.row, a.col = a.saved
+                out.append(seq)
+                continue
+            c = s[i]
+            i += 1
+            if c == "\r":
+                out.append(home)
+                a.col = 0
+            elif c == "\n":
+                out.append("\n" + home)
+                a.newline()
+            elif c == "\t":
+                n = min(8 - a.col % 8, max(a.width - a.col, 1))
+                out.append(" " * n)
+                a.col += n
+            elif not c.isprintable():
+                out.append(c)
+            else:
+                w = _width(c)
+                if a.col + w > a.width:
+                    out.append("\n" + home + " " * a.indent)
+                    a.newline()
+                    a.col = a.indent
+                out.append(c)
+                a.col += w
+        self.raw.write("".join(out))
+        return len(s)
+
+    def flush(self) -> None:
+        self.raw.flush()
+
+
+# --- 4. drawing a page: mutool, the margin, PNG ----------------------------------
+
+@dataclass(frozen=True)
+class Pixels:
+    """A drawn page: WIDTH x HEIGHT pixels, CHANNELS 1 (grey) or 3 (RGB), row by row."""
+
+    width: int
+    height: int
+    channels: int
+    data: bytes
+
+    def __post_init__(self) -> None:
+        assert self.channels in (1, 3) and len(self.data) == self.width * self.height * self.channels, "a whole picture"
+
+
+def parse_pnm(raw: bytes) -> Pixels:
+    """mutool's PNM (P5 grey, P6 RGB, 8 bits) as Pixels -- what it is not is an ERROR."""
+    m = re.match(rb"(P[56])\s+(?:#[^\n]*\n\s*)*(\d+)\s+(\d+)\s+(\d+)\s", raw)
+    if m is None or m.group(4) != b"255":
+        err("010", f"mutool gave no 8-bit PNM ({raw[:12]!r})")
+    w, h, ch = int(m.group(2)), int(m.group(3)), 1 if m.group(1) == b"P5" else 3
+    data = raw[m.end():m.end() + w * h * ch]
+    if len(data) != w * h * ch:
+        err("011", f"mutool's picture is cut short: {len(data)} of {w * h * ch} bytes")
+    return Pixels(w, h, ch, data)
+
+
+_DARK: Final = bytes(1 if v < 180 else 0 for v in range(256))     # a pixel darker than 180: something is printed
+
+
+def content_box(px: Pixels) -> tuple[float, float, float, float]:
+    """Where the page has something on it: (left, top, right, bottom) as parts
+    of its width and height, 1% around it. A row counts once 3 of its
+    sampled pixels are dark, and the side edges are each the third row's --
+    a speck of dust alone moves no edge. The whole page when nothing is
+    printed. In C-speed slices: one byte in STEP per row and column."""
+    step = max(1, px.width // 500)
+    rs = px.width * px.channels
+    rows: list[int] = []
+    firsts: list[int] = []
+    lasts: list[int] = []
+    for y in range(0, px.height, step):
+        row = px.data[y * rs:(y + 1) * rs]
+        line = (row if px.channels == 1 else row[1::3])[::step].translate(_DARK)
+        if line.count(1) >= 3:
+            rows.append(y)
+            firsts.append(line.find(1) * step)
+            lasts.append(line.rfind(1) * step)
+    if len(rows) < 3:
+        return 0.0, 0.0, 1.0, 1.0
+    firsts.sort()
+    lasts.sort()
+    m = 0.01
+    return (max(0.0, firsts[2] / px.width - m), max(0.0, rows[0] / px.height - m),
+            min(1.0, (lasts[-3] + step) / px.width + m), min(1.0, (rows[-1] + step) / px.height + m))
+
+
+def crop(px: Pixels, x0: int, y0: int, x1: int, y1: int) -> Pixels:
+    """PX's part from (X0, Y0) to (X1, Y1), at least a pixel each way --
+    white where it lies beyond PX's edges."""
+    x1, y1 = max(x1, x0 + 1), max(y1, y0 + 1)
+    c, rs = px.channels, px.width * px.channels
+    a, b = max(x0, 0), min(x1, px.width)                 # the columns PX has
+    blank = b"\xff" * ((x1 - x0) * c)
+    if a >= b:
+        rows = [blank] * (y1 - y0)
+    else:
+        left, right = b"\xff" * ((a - x0) * c), b"\xff" * ((x1 - b) * c)
+        rows = [left + px.data[y * rs + a * c:y * rs + b * c] + right if 0 <= y < px.height else blank
+                for y in range(y0, y1)]
+    return Pixels(x1 - x0, y1 - y0, c, b"".join(rows))
+
+
+@dataclass(frozen=True)
+class Frame:
+    """A picture's pixels (PART) and the middle they are cut around (CX, CY,
+    parts of the page's printed box) -- the middle as it was kept on the page."""
+
+    part: Pixels
+    cx: float
+    cy: float
+
+
+def frame(px: Pixels, aspect: float, z: float = 1.0, cx: float = 0.5, cy: float = 0.5) -> Frame:
+    """What of PX a picture of ASPECT -- the width over the height of the
+    cells it is drawn in -- shows: the printed box (content_box) zoomed Z
+    around (CX, CY), the middle moved so that the picture stays on the page
+    where the page fills it; at Z 1 the whole box, white beyond the page's
+    edges where the box's shape is not the picture's. kitty's protocol
+    stretches a picture to its cells, so it is cut to their shape here."""
+    l, t, r, b = content_box(px)
+    fw, fh = max(1.0, (r - l) * px.width), max(1.0, (b - t) * px.height)
+    vw, vh = (fw, fw / aspect) if fw / fh >= aspect else (fh * aspect, fh)
+    vw, vh = vw / z, vh / z
+    hx, hy = vw / (2 * fw), vh / (2 * fh)                # half the view, in parts of the printed box
+    cx = 0.5 if hx >= 0.5 else min(max(cx, hx), 1 - hx)
+    cy = 0.5 if hy >= 0.5 else min(max(cy, hy), 1 - hy)
+    x0, y0 = l * px.width + cx * fw - vw / 2, t * px.height + cy * fh - vh / 2
+    return Frame(crop(px, round(x0), round(y0), round(x0 + vw), round(y0 + vh)), cx, cy)
+
+
+def png(px: Pixels) -> bytes:
+    """PX as a PNG -- no filter, zlib at its fastest: written in milliseconds."""
+    import struct
+    import zlib
+
+    def chunk(kind: bytes, body: bytes) -> bytes:
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF)
+    rs = px.width * px.channels
+    raw = b"".join(b"\0" + px.data[y * rs:(y + 1) * rs] for y in range(px.height))
+    head = struct.pack(">IIBBBBB", px.width, px.height, 8, 0 if px.channels == 1 else 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head) + chunk(b"IDAT", zlib.compress(raw, 1)) + chunk(b"IEND", b"")
+
+
+def draw(s: Settings, pdf: Path, page: int, height: int) -> Pixels:
+    """PDF's PAGE (1-based) drawn HEIGHT pixels high, into memory -- mutool,
+    no file written. One that cannot be drawn is an ERROR saying mutool's
+    words."""
+    try:
+        r = subprocess.run([s.mutool, "draw", "-q", "-F", "pnm", "-h", str(height), "-o", "-", str(pdf), str(page)],
+                           capture_output=True, timeout=120)
+    except OSError as e:
+        err("012", f"{s.mutool}: {e.strerror or e} -- MuPDF's mutool draws the pages (brew mupdf-tools)")
+    except subprocess.TimeoutExpired:
+        err("013", f"{pdf}: page {page} not drawn within 120 s")
+    if r.returncode or not r.stdout:
+        err("014", f"{pdf}: page {page}: {r.stderr.decode('utf-8', 'replace').strip() or f'mutool rc {r.returncode}'}")
+    return parse_pnm(r.stdout)
+
+
+def page_count(s: Settings, pdf: Path) -> int:
+    """How many pages PDF has -- qpdf; 0 when it cannot tell."""
+    try:
+        r = subprocess.run([s.qpdf, "--show-npages", str(pdf)], capture_output=True, text=True, timeout=60)
+        return int(r.stdout.strip()) if r.returncode in (0, 3) and r.stdout.strip().isdigit() else 0
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+
+
+# --- 4b. changing a file: moves, the new file written whole, the old one kept ---
+
+MOVE: Final = re.compile(r"p(\d+)(?:-(\d+))?([ab])(\d+)")
+
+
+@dataclass(frozen=True)
+class Move:
+    """A move as typed -- p9a5, p8b3, p9-11a5: pages FIRST to LAST put after
+    (AFTER) or before page TO, every number as shown when it was typed."""
+
+    first: int
+    last: int
+    after: bool
+    to: int
+    text: str
+
+    def __post_init__(self) -> None:
+        assert 1 <= self.first <= self.last and self.to >= 1, "a move of pages that exist"
+
+
+def looks_like_move(word: str) -> bool:
+    """WORD is meant as a move -- `p` and a digit -- unless it names a file there."""
+    return re.match(r"p\d", word) is not None and not os.path.exists(word)
+
+
+def parse_move(word: str) -> Move:
+    """WORD as a Move -- what is no move an ERROR showing the three shapes."""
+    m = MOVE.fullmatch(word)
+    first = int(m.group(1)) if m else 0
+    last = int(m.group(2) or m.group(1)) if m else 0
+    if m is None or first < 1 or last < first or int(m.group(4)) < 1:
+        err("060", f"'{word}': no move -- p9a5 puts page 9 after page 5, p8b3 page 8 before page 3, p9-11a5 pages 9 to 11")
+    return Move(first, last, m.group(3) == "a", int(m.group(4)), word)
+
+
+def reordered(n: int, moves: Sequence[Move]) -> list[int]:
+    """The pages of an N-page file after MOVES, as their numbers now --
+    each move naming its pages by the numbers shown when it was typed, so
+    a move before it never shifts them. A page the file does not have, or a
+    move onto one of its own pages, is an ERROR, and nothing moves."""
+    order = list(range(1, n + 1))
+    for m in moves:
+        if m.last > n or m.to > n:
+            err("061", f"{m.text}: the file has {n} page(s) -- nothing moved")
+        if m.first <= m.to <= m.last:
+            err("062", f"{m.text}: page {m.to} is one of the pages it moves -- nothing moved")
+        block = list(range(m.first, m.last + 1))
+        rest = [p for p in order if p not in block]
+        i = rest.index(m.to) + (1 if m.after else 0)
+        order = rest[:i] + block + rest[i:]
+    return order
+
+
+def ranges(order: Sequence[int]) -> str:
+    """ORDER as qpdf's page ranges: rising runs as a-b, `1-3,9-10,4`."""
+    out: list[str] = []
+    i = 0
+    while i < len(order):
+        j = i
+        while j + 1 < len(order) and order[j + 1] == order[j] + 1:
+            j += 1
+        out.append(f"{order[i]}-{order[j]}" if j > i else str(order[i]))
+        i = j + 1
+    return ",".join(out)
+
+
+def old_name(pdf: Path) -> Path:
+    """A free hidden name beside PDF for the version a change replaces: `.<name>.my-pdf-old-<n>`."""
+    k = 1
+    while os.path.lexists(pdf.with_name(f".{pdf.name}.my-pdf-old-{k}")):
+        k += 1
+    return pdf.with_name(f".{pdf.name}.my-pdf-old-{k}")
+
+
+def leftovers(pdf: Path) -> list[Path]:
+    """What a run that ended early left beside PDF: its hidden old versions and a half-written new one."""
+    pat = re.compile(re.escape(f".{pdf.name}.my-pdf-") + r"(old-\d+|new)")
+    try:
+        return sorted(pdf.parent / n for n in os.listdir(pdf.parent) if pat.fullmatch(n))
+    except OSError:
+        return []
+
+
+def write_pages(s: Settings, pdf: Path, order: Sequence[int]) -> Path:
+    """PDF with its pages in ORDER, by qpdf (its bookmarks and text layer
+    kept): written whole beside it first, then put in its place by one
+    rename; the version it replaced kept beside it as a hidden hard link --
+    returned, for the Trash or for undo. Nothing changes when qpdf fails."""
+    tmp = pdf.with_name(f".{pdf.name}.my-pdf-new")
+    try:
+        r = subprocess.run([s.qpdf, str(pdf), "--pages", str(pdf), ranges(order), "--", str(tmp)],
+                           capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        tmp.unlink(missing_ok=True)
+        err("063", f"{s.qpdf}: {getattr(e, 'strerror', None) or e} -- qpdf writes the pages (brew qpdf)")
+    if r.returncode not in (0, 3) or not tmp.is_file():       # 3: qpdf's warnings, the file written
+        tmp.unlink(missing_ok=True)
+        err("064", f"{pdf}: qpdf refused [rc {r.returncode}]: {r.stderr.strip()[:200]} -- nothing changed")
+    old = old_name(pdf)
+    try:
+        os.link(pdf, old)
+        os.replace(tmp, pdf)
+    except OSError as e:
+        tmp.unlink(missing_ok=True)
+        if old.is_file() and pdf.is_file() and os.path.samefile(old, pdf):
+            old.unlink()
+        err("065", f"{pdf}: {e.strerror or e} -- nothing changed")
+    return old
+
+
+def to_trash(s: Settings, path: Path) -> None:
+    """PATH into the Trash (TRASH) -- an ERROR, and PATH where it was, when that fails."""
+    try:
+        r = subprocess.run([s.trash, str(path)], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        err("066", f"{path}: not put in the Trash ({s.trash}: {getattr(e, 'strerror', None) or e})")
+    if r.returncode:
+        err("067", f"{path}: not put in the Trash [rc {r.returncode}]: {r.stderr.strip()[:200]}")
+
+
+@dataclass(frozen=True)
+class Change:
+    """One change the viewer made: PDF as it is now, and what it was -- the
+    hidden OLD version a rewrite replaced, or the name WAS before a rename."""
+
+    pdf: Path
+    old: Path | None = None
+    was: Path | None = None
+
+    def __post_init__(self) -> None:
+        assert (self.old is None) != (self.was is None), "a rewrite or a rename"
+
+
+class Changes:
+    """The viewer's changes to files, newest last: `u` takes the newest back
+    (a rewrite's old version put back, a rename undone); end() gives the old
+    versions still kept to the Trash, a line each."""
+
+    def __init__(self, s: Settings) -> None:
+        self.s = s
+        self.kept: list[Change] = []
+
+    def keep(self, pdf: Path, old: Path) -> None:
+        self.kept.append(Change(pdf, old=old))
+
+    def renamed(self, was: Path, now: Path) -> None:
+        self.kept.append(Change(now, was=was))
+
+    def undo(self) -> Path | None:
+        """The newest change taken back -- the file's path now, or None when
+        there is none. A rename back onto a name taken meanwhile is an ERROR,
+        and the change stays."""
+        if not self.kept:
+            return None
+        c = self.kept[-1]
+        if c.old is not None:
+            os.replace(c.old, c.pdf)
+            self.kept.pop()
+            return c.pdf
+        assert c.was is not None
+        if os.path.lexists(c.was):
+            err("085", f"{c.was} exists again -- the rename is not taken back")
+        os.rename(c.pdf, c.was)
+        self.kept.pop()
+        return c.was
+
+    def end(self) -> list[str]:
+        """Every old version kept into the Trash: what to say about each."""
+        said: list[str] = []
+        for c in self.kept:
+            if c.old is None:
+                continue
+            try:
+                to_trash(self.s, c.old)
+                said.append(f"{c.pdf}: the version before the change to the Trash")
+            except PdfError as e:
+                said.append(f"ERROR {e.code} [2]: {e.text} -- it stays beside {c.pdf.name}")
+        self.kept = []
+        return said
+
+
+def new_name(pdf: Path, new: str) -> Path:
+    """Where `rename PDF NEW` puts it: a bare name in PDF's own folder, a
+    path where it says (~ too); a name with no extension gets PDF's."""
+    target = Path(os.path.expanduser(new)) if "/" in new else pdf.parent / new
+    return target if target.suffix else target.with_name(target.name + pdf.suffix)
+
+
+def rename_pdf(pdf: Path, new: str) -> Path:
+    """PDF renamed to NEW (new_name) -- never over a file there, nor into a
+    folder that is not: each an ERROR, and nothing moves. To another volume
+    it is copied, then the original goes."""
+    import shutil
+    target = new_name(pdf, new)
+    if os.path.lexists(target):
+        err("080", f"{target} exists -- never written over")
+    if not target.parent.is_dir():
+        err("081", f"{target.parent}: no such folder")
+    try:
+        os.rename(pdf, target)
+    except OSError as e:
+        import errno
+        if e.errno != errno.EXDEV:
+            err("082", f"{pdf} -> {target}: {e.strerror or e}")
+        shutil.move(str(pdf), str(target))
+    return target
+
+
+_AS_PRINT: Final = """\
+on run argv
+  -- my-pdf print: Preview's print dialog for one file
+  set p to item 1 of argv
+  set secs to (item 2 of argv) as integer
+  try
+    set f to (POSIX file p) as alias
+    with timeout of secs seconds
+      tell application id "com.apple.Preview"
+        activate
+        print f with print dialog
+      end tell
+    end timeout
+  on error msg number num
+    return "ERR" & character id 31 & num & character id 31 & msg
+  end try
+  return "OK"
+end run
+"""
+
+
+def print_pdf(s: Settings, pdf: Path) -> str:
+    """PDF's print dialog (Preview's), waited for up to PRINT_TIMEOUT: what
+    to say -- `printed`, or `print cancelled` when the dialog was cancelled;
+    another failure is an ERROR with its number."""
+    try:
+        r = subprocess.run([SEAMS.osascript, "-", str(pdf.resolve()), str(s.print_timeout)], input=_AS_PRINT,
+                           capture_output=True, text=True, timeout=s.print_timeout + 30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        err("083", f"{pdf}: the print dialog: {getattr(e, 'strerror', None) or e}")
+    out = r.stdout.strip()
+    if out == "OK":
+        return f"{pdf}: printed"
+    parts = out.split("\x1f")
+    if len(parts) == 3 and parts[1] == "-128":
+        return f"{pdf}: print cancelled"
+    err("084", f"{pdf}: the print dialog failed [{parts[1] if len(parts) == 3 else r.returncode}]: "
+               f"{(parts[2] if len(parts) == 3 else r.stderr.strip())[:200]}")
+
+
+def cmd_rename(words: Sequence[str]) -> int:
+    """`rename <FILE> <NEW>` -- one line, `<file> -> <new>`."""
+    if len(words) != 2:
+        err("086", f"rename: <FILE> <NEW>, not {len(words)} word(s) ({SCRIPT_NAME} --help)")
+    pdf = Path(words[0])
+    if not pdf.is_file():
+        err("020", f"{pdf}: no such file")
+    OUT.result(f"{pdf} -> {rename_pdf(pdf, words[1])}")
+    return 0
+
+
+def cmd_trash(s: Settings, words: Sequence[str]) -> int:
+    """`trash <FILE>..` -- each into the Trash, a line each; one missing an ERROR line, the rest go on."""
+    if not words:
+        err("087", f"trash: which FILE? ({SCRIPT_NAME} --help)")
+    rc = 0
+    for w in words:
+        pdf = Path(w)
+        try:
+            if not pdf.is_file():
+                err("020", f"{pdf}: no such file")
+            to_trash(s, pdf)
+            OUT.result(f"{pdf} -> the Trash")
+        except PdfError as e:
+            OUT.error(f"ERROR {e.code} [2]: {e.text}")
+            rc = 2
+    return rc
+
+
+def cmd_print(s: Settings, words: Sequence[str]) -> int:
+    """`print <FILE>` -- its print dialog, one line saying how it ended."""
+    if len(words) != 1:
+        err("088", f"print: one FILE, not {len(words)} ({SCRIPT_NAME} --help)")
+    pdf = Path(words[0])
+    if not pdf.is_file():
+        err("020", f"{pdf}: no such file")
+    OUT.result(print_pdf(s, pdf))
+    return 0
+
+
+def cmd_reorder(s: Settings, words: Sequence[str]) -> int:
+    """`reorder`: the moves and one FILE, in any order -- the file written in
+    the new order, the old order to the Trash, one line."""
+    moves = [parse_move(w) for w in words if looks_like_move(w)]
+    files = [w for w in words if not looks_like_move(w)]
+    if len(files) != 1:
+        err("068", f"reorder: one FILE and its moves -- {len(files)} file(s) named ({SCRIPT_NAME} --help)")
+    if not moves:
+        err("069", "reorder: no move -- p9a5 puts page 9 after page 5, p8b3 page 8 before page 3")
+    pdf = Path(files[0])
+    if not pdf.is_file():
+        err("020", f"{pdf}: no such file")
+    phase(f"reordering {pdf}")
+    n = page_count(s, pdf)
+    if not n:
+        err("070", f"{pdf}: qpdf cannot count its pages -- no PDF?")
+    order = reordered(n, moves)
+    if order == list(range(1, n + 1)):
+        OUT.result(f"{pdf} -- already in that order, nothing written")
+        return 0
+    to_trash(s, write_pages(s, pdf, order))
+    OUT.result(f"{pdf} -> {pdf}  (pages {' '.join(map(str, order))}; the old order to the Trash)")
+    return 0
+
+
+BLURRY: Final = 400              # the quick first picture's height in pixels, shown only while the sharp one is not ready
+Key = tuple[Path, int, int]      # a drawing: (file, page, height)
+
+
+class Drawings:
+    """The pages drawn, by (file, page, height), and the drawing of the ones
+    asked for -- each in a thread of its own, at most WORKERS at once; WAKE
+    is written to when one is done, so a waiting screen redraws. Newest
+    asked first: the page shown never waits behind the ones drawn ahead."""
+
+    WORKERS: Final = 3
+
+    def __init__(self, s: Settings) -> None:
+        self.s = s
+        self.done: dict[Key, Pixels] = {}
+        self.failed: dict[Key, str] = {}
+        self.wanted: list[Key] = []
+        self.busy: set[Key] = set()
+        self.gen: dict[Path, int] = {}       # a file's version: a drawing of an older one is dropped when it ends
+        self.cond = threading.Condition()
+        self.wake_r, self.wake_w = os.pipe()
+        os.set_blocking(self.wake_w, False)
+
+    def want(self, pdf: Path, page: int, height: int) -> None:
+        """PDF's PAGE at HEIGHT drawn, behind -- at once when a worker is free."""
+        key = (pdf, page, height)
+        with self.cond:
+            if key in self.done or key in self.busy or key in self.failed:
+                return
+            if key in self.wanted:
+                self.wanted.remove(key)
+            self.wanted.append(key)
+            if len(self.busy) < self.WORKERS:
+                self._start()
+
+    def _start(self) -> None:
+        key = self.wanted.pop()
+        self.busy.add(key)
+        threading.Thread(target=self._draw, args=(key,), name="drawing", daemon=True).start()
+
+    def renamed(self, was: Path, now: Path) -> None:
+        """A file renamed: its drawings are the same pages under the new name."""
+        with self.cond:
+            for k in [k for k in self.done if k[0] == was]:
+                self.done[(now, k[1], k[2])] = self.done.pop(k)
+            for k in [k for k in self.failed if k[0] == was]:
+                self.failed[(now, k[1], k[2])] = self.failed.pop(k)
+
+    def forget(self, pdf: Path) -> None:
+        """PDF changed: what was drawn of it goes, and a drawing under way of the old version is dropped."""
+        with self.cond:
+            self.gen[pdf] = self.gen.get(pdf, 0) + 1
+            for d in (self.done, self.failed):
+                for k in [k for k in d if k[0] == pdf]:
+                    del d[k]
+            self.wanted = [k for k in self.wanted if k[0] != pdf]
+
+    def _draw(self, key: Key) -> None:
+        with self.cond:
+            gen = self.gen.get(key[0], 0)
+        try:
+            got: Pixels | None = draw(self.s, *key)
+            why = ""
+        except PdfError as e:
+            got, why = None, e.text
+        with self.cond:
+            self.busy.discard(key)
+            if self.gen.get(key[0], 0) != gen:
+                pass                      # the file changed meanwhile: an old version's drawing
+            elif got is not None:
+                self.done[key] = got
+            else:
+                self.failed[key] = why
+            while self.wanted and len(self.busy) < self.WORKERS:
+                self._start()
+            self.cond.notify_all()
+        try:
+            os.write(self.wake_w, b".")
+        except OSError:
+            pass                         # a full pipe: a wake is already waiting
+
+    def _best(self, pdf: Path, page: int) -> Pixels | None:
+        got = [v for (f, p, _), v in self.done.items() if f == pdf and p == page]
+        return max(got, key=lambda v: v.height) if got else None
+
+    def best(self, pdf: Path, page: int) -> Pixels | None:
+        """The sharpest drawing of PDF's PAGE done so far."""
+        with self.cond:
+            return self._best(pdf, page)
+
+    def first(self, pdf: Path, page: int, sharp: int, timeout: float) -> Pixels | None:
+        """The first picture of PDF's PAGE: the sharp one (SHARP high) when it
+        is ready, the blurry one only while it is not -- waited for up to
+        TIMEOUT seconds; None when none comes."""
+        until = time.time() + timeout
+        with self.cond:
+            while time.time() < until:
+                if (pdf, page, sharp) in self.done:
+                    return self.done[(pdf, page, sharp)]
+                got = self._best(pdf, page)
+                if got is not None:      # the blurry one is in: the sharp one a moment more, then it
+                    self.cond.wait_for(lambda: (pdf, page, sharp) in self.done, 0.03)
+                    return self.done.get((pdf, page, sharp), got)
+                if not any(k[0] == pdf and k[1] == page for k in (*self.busy, *self.wanted)):
+                    return None
+                self.cond.wait(max(0.0, until - time.time()))
+        return None
+
+    def why(self, pdf: Path, page: int) -> str:
+        with self.cond:
+            return next((w for (f, p, _), w in self.failed.items() if f == pdf and p == page), "")
+
+    def drain(self) -> None:
+        """The wakes read, so the pipe never fills."""
+        import select
+        while select.select([self.wake_r], [], [], 0)[0]:
+            if not os.read(self.wake_r, 4096):
+                break
+
+
+# --- 5. the pane: a page on screen, zoomed and panned -- what hosts embed ---------
+
+PAGE_ARROWS: Final = {"\x1b[A": (0, -1), "\x1bOA": (0, -1), "\x1b[B": (0, 1), "\x1bOB": (0, 1),
+                      "\x1b[C": (1, 0), "\x1bOC": (1, 0), "\x1b[D": (-1, 0), "\x1bOD": (-1, 0)}
+PAGE_DOWN: Final = "\x1b[6~"
+PAGE_UP: Final = "\x1b[5~"
+PAGE_KEYS: Final = ("+", "=", "-", "0", *PAGE_ARROWS, PAGE_DOWN, PAGE_UP)
+
+
+class Pane:
+    """A PDF's page on the left of the screen, fitted to what is printed on
+    it and as tall as the terminal, the text of whoever shows it to its
+    right (AT, a Column's place) -- what my-pdf's viewer is, and what a
+    host embeds (my-docs' sort, API 3). `+` `=` `-` zoom around the middle,
+    `0` fits again, the arrows pan PAN_STEP of what is shown and stop at
+    the page's edge, PageDown and PageUp turn the page; each press draws the
+    page over the last -- never a clear between. The first picture of a
+    page is a quick blurry one only while the sharp one is not ready; the
+    next and previous pages are drawn behind the one shown. start() takes
+    the alternate screen, end() gives it back."""
+
+    def __init__(self, s: Settings = DEFAULTS, term: Terminal | None = None) -> None:
+        self.s = s
+        self.term = term                      # the terminal it draws on (my_term); None: nothing is drawn
+        self.at = ColumnAt()
+        self.drawings = Drawings(s)
+        self.cell = (2.0, 1.0)                # a cell's height and width: the page's width from its height
+        self.pdf: Path | None = None
+        self.page = 1
+        self.pages = 0                        # 0: not counted yet
+        self.size = (10, 10)                  # the page's columns and rows on screen
+        self.z, self.cx, self.cy = 1.0, 0.5, 0.5     # the zoom, the middle of what is shown (parts of the fitted page)
+        self.started = False
+        self.shown_height = 0                 # the drawing on screen now: its height (0: none)
+        self.first_ms = 0.0                   # the first picture's time, for -V
+
+    @staticmethod
+    def of(s: Settings = DEFAULTS) -> tuple[Pane | None, str]:
+        """The pane and "", where stdin, stdout and stderr are the terminal,
+        it draws pictures (my_term: iTerm2, ShellFish; through tmux as
+        my_term says) and its window holds a page and TEXT_MIN columns
+        beside it (TEXT_MIN + 20 columns, 10 rows). Else None, and why in a
+        few words with the value that decided it -- the host says it in one
+        line and shows the page its own way (Quick Look). Asked in that
+        order: the remedy said is the one that helps (a wider Terminal.app
+        would still draw nothing)."""
+        for fd, name in ((0, "stdin"), (1, "stdout"), (2, "stderr")):
+            what = SEAMS.not_terminal(fd)
+            if what:
+                return None, f"{name} is {what}, not the terminal"
+        term = SEAMS.terminal()
+        if not term.draws():
+            return None, no_pictures(term)
+        cols, rows, _, _ = SEAMS.screen_size()
+        need = s.text_min + 20
+        if cols < need:
+            full = " (iTerm2: Toggle Full Screen)" if term.kind == "iterm2" else ""
+            return None, f"window {cols} columns, the page needs {need} -- make it wider{full}"
+        if rows < 10:
+            return None, f"window {rows} rows, the page needs 10 -- make it taller"
+        return Pane(s, term), ""
+
+    def put(self, text: str) -> None:
+        """TEXT straight to the terminal -- the page's own drawing, never through a Column."""
+        sys.stderr.write(text)
+        sys.stderr.flush()
+
+    def column(self, stream: Writes) -> Column:
+        """STREAM, written to the right of the page."""
+        return Column(stream, self.at)
+
+    def start(self) -> None:
+        """The alternate screen, and the cell's size: from the pixels the
+        terminal gives (ssh passes them on), else 2:1."""
+        if self.started:
+            return
+        self.started = True
+        self.put("\x1b[?1049h")
+        cols, rows, xp, yp = SEAMS.screen_size()
+        if xp and yp and cols and rows:
+            self.cell = (yp / rows, xp / cols)
+
+    def end(self) -> None:
+        """The screen as it was before start()."""
+        if self.started:
+            self.started = False
+            self.put("\x1b[?1049l")
+
+    def sharp(self) -> int:
+        """The height to draw the page at for the zoom now: the screen's
+        pixels for it (twice the cells', Retina's) times the zoom -- at most 6000."""
+        return min(6000, max(BLURRY + 1, round(self.size[1] * self.cell[0] * 2 * self.z)))
+
+    def show(self, pdf: Path, page: int = 1) -> None:
+        """PDF's PAGE begins: the screen cleared, the page drawn on its left
+        (its zoom kept when the same page is asked again), the column laid
+        out beside it -- there it stays for the page -- and the cursor at its
+        top; the pages beside it asked for, behind."""
+        self.start()
+        if pdf != self.pdf or page != self.page:
+            self.z, self.cx, self.cy = 1.0, 0.5, 0.5
+        if pdf != self.pdf:
+            self.pages = 0
+            threading.Thread(target=self._count, args=(pdf,), name="counting", daemon=True).start()
+        self.pdf, self.page = pdf, page
+        self.lay_out()
+        self.put("\x1b[2J\x1b[H")
+        self.at.row, self.at.col, self.at.scrolled = 1, 0, 0
+        t = time.time()
+        sharp = self.sharp()
+        self.drawings.want(pdf, page, BLURRY)
+        self.drawings.want(pdf, page, sharp)              # newest first: the sharp one starts at once
+        self.drawings.first(pdf, page, sharp, 60)
+        self.first_ms = (time.time() - t) * 1000
+        self.lay_out()                                    # the page's shape as drawn, while nothing is beside it
+        self.draw()
+        self.put(f"\x1b[1;{self.at.x0}H")
+        self.at.row, self.at.col = 1, 0
+        for p in (page + 1, page - 1):
+            if p >= 1 and (not self.pages or p <= self.pages):
+                self.drawings.want(pdf, p, sharp)
+
+    def _count(self, pdf: Path) -> None:
+        n = page_count(self.s, pdf)
+        if pdf == self.pdf:
+            self.pages = n
+
+    def changed(self, pdf: Path) -> None:
+        """PDF was written anew (a change, an undo): its drawings go, its pages are counted again."""
+        self.drawings.forget(pdf)
+        if pdf == self.pdf:
+            self.pages = page_count(self.s, pdf)
+            self.page = max(1, min(self.page, self.pages or 1))
+            self.shown_height = 0
+
+    def ahead(self, pdf: Path) -> None:
+        """PDF's first page drawn behind, before it is shown -- a host's next document (sort)."""
+        self.drawings.want(pdf, 1, self.sharp())
+
+    def lay_out(self) -> None:
+        """The page's place on the screen, as the terminal is now (fit),
+        leaving TEXT_MIN columns; the column to its right, never its last one."""
+        cols, rows, _, _ = SEAMS.screen_size()
+        self.size = self.fit(cols - self.s.text_min, rows)
+        self.at.x0, self.at.rows = self.size[0] + 3, rows
+        self.at.width = cols - self.at.x0
+
+    def fit(self, most: int, rows: int) -> tuple[int, int]:
+        """The page's columns and rows on a screen of ROWS: as tall as it but
+        its last row, as wide as the printed part's shape and the cell's give
+        -- at most MOST columns, at least 10."""
+        ch, cw = self.cell
+        px = self.drawings.best(self.pdf, self.page) if self.pdf is not None else None
+        shape = 0.707
+        if px is not None:
+            l, t, r, b = content_box(px)
+            shape = (r - l) * px.width / max(1.0, (b - t) * px.height)
+        h = rows - 1
+        return max(10, min(round(h * ch * shape / cw), most)), h
+
+    def draw(self) -> None:
+        """The page as zoomed and panned, at the screen's top left over the
+        last drawing -- never a clear: the column stays where show() laid it
+        out (the host's text in it kept), the page fitted to what is left of
+        it, the strip a narrower one gives up erased. Drawn from the cursor's
+        row (AT), which stays where it was. Nothing drawn yet: nothing; a page
+        that cannot be drawn: its reason in its place."""
+        if self.pdf is None:
+            return
+        px = self.drawings.best(self.pdf, self.page)
+        if px is None:
+            why = self.drawings.why(self.pdf, self.page)
+            if why:
+                self.put(f"\x1b7\x1b[1;1H(page {self.page} not drawn: {why[:max(10, self.size[0] - 20)]})\x1b8")
+            return
+        old_w = self.size[0]
+        self.size = self.fit(self.at.x0 - 3, self.at.rows)
+        w, h = self.size
+        gone = "".join(f"\x1b[{y};{w + 1}H\x1b[{old_w - w}X" for y in range(1, h + 1)) if w < old_w else ""
+        ch, cw = self.cell
+        f = frame(px, w * cw / (h * ch), self.z, self.cx, self.cy)
+        self.cx, self.cy = f.cx, f.cy
+        self.put("\x1b7" + gone + f"\x1b[{h + 1};1H" + " " * (w + 1) + "\x1b8")
+        if not SEAMS.picture(self.term, png(f.part), w, h, self.at.row - 1, 1):
+            self.put(f"\x1b7\x1b[1;1H(page {self.page} not drawn: the terminal cannot place it here)\x1b8")
+        self.shown_height = px.height
+        if px.height < self.sharp():                      # sharper wanted for this zoom: drawn behind
+            self.drawings.want(self.pdf, self.page, self.sharp())
+
+    def act(self, k: str) -> bool:
+        """K a page key -- + = zoom in, - out, 0 fits again, an arrow pans,
+        PageDown/PageUp the next and previous page -- done, and the page
+        drawn again: True. Any other key: False."""
+        if self.pdf is None or k not in PAGE_KEYS:
+            return False
+        if k in (PAGE_DOWN, PAGE_UP):
+            to = self.page + (1 if k == PAGE_DOWN else -1)
+            if to < 1 or (self.pages and to > self.pages):
+                self.put("\a")
+                return True
+            self.show(self.pdf, to)
+            return True
+        if k in PAGE_ARROWS:
+            dx, dy = PAGE_ARROWS[k]
+            self.cx += dx * self.s.pan_step / self.z
+            self.cy += dy * self.s.pan_step / self.z
+        else:
+            z = 1.0 if k == "0" else min(self.s.zoom_max, max(1.0, self.z * (1 / self.s.zoom_step if k == "-" else self.s.zoom_step)))
+            self.z = 1.0 if z < 1.05 else z
+        self.draw()
+        return True
+
+    def wait(self, fd: int) -> None:
+        """Until FD -- the host's keys, in cbreak or raw mode -- has one to
+        read: the page kept current meanwhile, each sharper drawing drawn as
+        it comes in (refresh). A host calls it where it would block on a key."""
+        import select
+        while True:
+            self.refresh()
+            if fd in select.select([fd, self.drawings.wake_r], [], [])[0]:
+                return
+
+    def refresh(self) -> None:
+        """Before a key is read: a sharper drawing that arrived meanwhile is
+        drawn; when the column has moved the screen up -- the page with it --
+        the page is drawn again at the top."""
+        self.drawings.drain()
+        if self.pdf is None:
+            return
+        px = self.drawings.best(self.pdf, self.page)
+        if (px is not None and px.height > self.shown_height) or self.at.scrolled:
+            self.draw()
+        self.at.scrolled = 0
+
+
+# --- 6. the viewer, the command line, main --------------------------------------
+
+VIEW_KEYS: Final = "[PgDn/PgUp] page  [+ - 0] zoom  [arrows] pan  [o]verview  [r]ename [T]rash [P]rint  [u]ndo  [q]uit > "
+OVERVIEW_KEYS: Final = "a move -- p9a5, p8b3, p9-11a5 -- then Enter; [PgDn/PgUp] more pages, [u]ndo, Enter or Esc back"
+
+
+def read_key(fd: int) -> str:
+    """One key -- an escape sequence whole (an arrow, PageDown) -- from the terminal FD, in cbreak mode already."""
+    import select
+    k = os.read(fd, 1).decode("utf-8", "replace")
+    if k == "\x1b":
+        while select.select([fd], [], [], 0.05)[0]:
+            k += os.read(fd, 1).decode("utf-8", "replace")
+            if k[1:2] not in ("[", "O") or (len(k) > 2 and "@" <= k[-1] <= "~"):
+                break
+    return k or "q"
+
+
+@dataclass(frozen=True)
+class Grid:
+    """The overview's layout: PER_ROW pages a row, each W x H cells with its
+    number under it, ROWS rows on the screen."""
+
+    per_row: int
+    w: int
+    h: int
+    rows: int
+
+
+def grid(n: int, cols: int, rows: int, cell: tuple[float, float]) -> Grid:
+    """The largest pages that let all N fit on a COLS x ROWS screen -- the
+    two last rows for the move line; when not even 3-row pages fit them
+    all, 3-row pages and PageDown/PageUp for the rest."""
+    avail = max(4, rows - 3)
+    ch, cw = cell
+    for h in range(min(avail - 1, 30), 2, -1):
+        w = max(4, round(h * ch * 0.707 / cw))
+        per_row = max(1, cols // (w + 2))
+        fit = max(1, avail // (h + 1))
+        if per_row * fit >= n or h == 3:
+            return Grid(per_row, w, h, fit)
+    return Grid(max(1, cols // 6), 4, 3, max(1, avail // 4))
+
+
+def overview(pane: Pane, pdf: Path, fd: int, changes: Changes) -> None:
+    """`o` (or `my-pdf pages`): every page small with its number, as many as
+    fit; a move typed and Enter does it -- the file written in the new
+    order, the overview drawn again numbered anew, the old version kept for
+    `u`. Enter on an empty line, Esc or q goes back."""
+    import select
+    line, said, top = "", "", 0
+    while True:
+        cols, rows, _, _ = SEAMS.screen_size()
+        n = pane.pages or page_count(pane.s, pdf)
+        pane.pages = n
+        g = grid(n, cols, rows, pane.cell)
+        thumb = max(60, round(g.h * pane.cell[0] * 2))
+        shown = list(range(top + 1, min(n, top + g.per_row * g.rows) + 1))
+        for p in shown:
+            pane.drawings.want(pdf, p, thumb)
+        out = ["\x1b[2J\x1b[H"]
+        thumbs: list[tuple[int, int, Pixels]] = []
+        for i, p in enumerate(shown):
+            r, c = divmod(i, g.per_row)
+            y, x = 1 + r * (g.h + 1), 1 + c * (g.w + 2)
+            px = pane.drawings.best(pdf, p)
+            if px is not None:
+                thumbs.append((y, x, px))
+            label = str(p)
+            out.append(f"\x1b[{y + g.h};{x + max(0, (g.w - len(label)) // 2)}H{label}")
+        more = f"   (pages {shown[0]}-{shown[-1]} of {n})" if shown and len(shown) < n else ""
+        for row, text in ((rows - 2, OVERVIEW_KEYS + more), (rows - 1, said), (rows, f"move> {line}")):
+            out.append(f"\x1b[{row};1H\x1b[K" + text[:max(1, cols - 1)])     # never the last column
+        pane.put("".join(out))
+        aspect = g.w * pane.cell[1] / (g.h * pane.cell[0])
+        for y, x, px in thumbs:                           # over the text: the cursor is on the move line, the last row
+            SEAMS.picture(pane.term, png(frame(px, aspect).part), g.w, g.h, rows - y, x)
+        while True:
+            ready = select.select([fd, pane.drawings.wake_r], [], [], 0.5)[0]
+            pane.drawings.drain()
+            if fd in ready:
+                break
+            if pane.drawings.wake_r in ready:
+                break                                     # a page drawn: the overview again
+        if fd not in ready:
+            continue
+        k = read_key(fd)
+        if k in ("\r", "\n"):
+            if not line.strip():
+                return
+            try:
+                order = reordered(n, [parse_move(w) for w in line.split()])
+                if order == list(range(1, n + 1)):
+                    said = "already in that order -- nothing written"
+                else:
+                    changes.keep(pdf, write_pages(pane.s, pdf, order))
+                    pane.changed(pdf)
+                    said = f"pages {' '.join(map(str, order))} -- written; u takes it back"
+            except PdfError as e:
+                said = f"refused: {e.text}"
+            line = ""
+        elif k in ("\x1b", "q") and not line:
+            return
+        elif k == "u" and not line:
+            back = changes.undo()
+            if back is None:
+                said = "nothing to take back"
+            else:
+                pane.changed(back)
+                said = "the last change taken back"
+        elif k == PAGE_DOWN:
+            top = min(max(0, n - 1), top + g.per_row * g.rows)
+        elif k == PAGE_UP:
+            top = max(0, top - g.per_row * g.rows)
+        elif k in ("\x7f", "\x08"):
+            line = line[:-1]
+        elif k == "\x1b":
+            line = ""
+        elif len(k) == 1 and k.isprintable():
+            line += k
+
+
+def path_choices(text: str) -> list[str]:
+    """What Tab offers for TEXT on the rename line: the folders (with their /)
+    and PDFs whose path starts with it -- ~ kept as typed."""
+    head, _, part = text.rpartition("/")
+    base = os.path.expanduser(head) if head else "."
+    try:
+        names = sorted(os.listdir(base or "/"))
+    except OSError:
+        return []
+    got: list[str] = []
+    for n in names:
+        if n.startswith(part) and not n.startswith("."):
+            shown = f"{head}/{n}" if head or text.startswith("/") else n
+            got.append(shown + "/" if os.path.isdir(os.path.join(base or "/", n)) else shown)
+    return got
+
+
+def common_start(words: Sequence[str]) -> str:
+    """The longest start all WORDS share -- "" for none. (os.path.commonprefix
+    did this for strings; Python 3.15 deprecates it, and its warning lands on the screen.)"""
+    if not words:
+        return ""
+    lo, hi = min(words), max(words)             # the two that differ first, in sort order
+    n = 0
+    while n < len(lo) and lo[n] == hi[n]:
+        n += 1
+    return lo[:n]
+
+
+def edit_line(fd: int, put: Callable[[str], None], prompt: str, value: str,
+              choices: Callable[[str], Sequence[str]]) -> str | None:
+    """A line edited at the end: VALUE shown after PROMPT (PUT draws the
+    line from its start), a key a character, Backspace, Tab as a shell's --
+    as far as the matching CHOICES agree, a second Tab where nothing more is
+    common lists them (the line drawn again under them) -- Enter takes it,
+    Esc gives None."""
+    line, tabbed = value, False
+    put(prompt + line)
+    while True:
+        k = read_key(fd)
+        twice, tabbed = tabbed and k == "\t", k == "\t"
+        if k in ("\r", "\n"):
+            return line
+        if k in ("\x1b", "\x04"):
+            return None
+        if k == "\t":
+            found = [c for c in choices(line) if c.startswith(line)]
+            common = common_start(found) if found else line
+            if len(common) > len(line):
+                line = common
+            elif len(found) > 1 and twice:
+                put("  ".join(found[:30]) + (f"  ... {len(found) - 30} more" if len(found) > 30 else ""))
+                put("\n" + prompt + line)
+                continue
+            else:
+                put("\a" + prompt + line)
+                continue
+        elif k in ("\x7f", "\x08"):
+            line = line[:-1]
+        elif len(k) == 1 and k.isprintable():
+            line += k
+        put(prompt + line)
+
+
+def view(s: Settings, pdf: Path, start_overview: bool = False) -> int:
+    """`my-pdf <FILE>`: the viewer -- the page and its keys, `o` the
+    overview (START_OVERVIEW: `my-pdf pages`), `u` undoes the last change;
+    without a terminal that draws pictures, Quick Look shows it. What an
+    earlier run that ended early left beside the file goes to the Trash first."""
+    if not pdf.is_file():
+        err("020", f"{pdf}: no such file")
+    for left in leftovers(pdf):
+        to_trash(s, left)
+        OUT.note(f"    > {left}: left by a run that ended early -- to the Trash")
+    pane, why = Pane.of(s)
+    if pane is None:
+        OUT.note(f"    > Quick Look shows {pdf}: {why}")
+        subprocess.run([SEAMS.qlmanage, "-p", str(pdf)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return 0
+    import select
+    import termios
+    import tty
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    resized = [False]
+    signal.signal(signal.SIGWINCH, lambda _n, _f: resized.__setitem__(0, True))
+    phase(f"viewing {pdf}")
+    changes = Changes(s)
+    said: list[str] = []
+    try:
+        tty.setcbreak(fd, termios.TCSANOW)
+        pane.show(pdf)
+        if start_overview:
+            overview(pane, pdf, fd, changes)
+            pane.show(pdf, pane.page)
+        col = pane.column(sys.stderr)
+        shown: tuple[int, float, int] = (-1, -1.0, -1)
+        note = ""                                # what the last key did, under the keys
+        while True:
+            state = (pane.page, pane.z, pane.pages)
+            if state != shown:
+                shown = state
+                col.write(f"\x1b[1;{pane.at.x0}H\x1b[K{pdf.name}\n\x1b[K"
+                          f"page {pane.page}/{pane.pages or '?'}   zoom {pane.z:.1f}x\n\x1b[K"
+                          + (f"    > first picture {pane.first_ms:.0f} ms" if OUT.vrb else "") + "\n\x1b[K"
+                          + (f"\x1b[6;{pane.at.x0}H\x1b[K{note}\x1b[4;{pane.at.x0}H\x1b[K" if note else "") + VIEW_KEYS)
+                sys.stderr.flush()
+            ready = select.select([fd, pane.drawings.wake_r], [], [], 0.5)[0]
+            if resized[0]:
+                resized[0] = False
+                pane.show(pdf, pane.page)
+                shown = (-1, -1.0, -1)
+                continue
+            pane.refresh()
+            if fd not in ready:
+                continue
+            k = read_key(fd)
+            if k in ("q", "\x04"):
+                return 0
+            if k == "o":
+                overview(pane, pdf, fd, changes)
+                pane.show(pdf, pane.page)
+                shown = (-1, -1.0, -1)
+            elif k == "u":
+                try:
+                    back = changes.undo()
+                except PdfError as e:
+                    back, note = None, f"refused: {e.text}"
+                if back is None:
+                    sys.stderr.write("\a")
+                else:
+                    if back != pdf:              # a rename taken back
+                        pane.drawings.renamed(pdf, back)
+                        pdf = back
+                    pane.changed(pdf)
+                    pane.show(pdf, pane.page)
+                    note = "the last change taken back"
+                shown = (-1, -1.0, -1)
+            elif k == "r":
+                row = f"\x1b[6;{pane.at.x0}H\x1b[K"
+
+                def put(text: str) -> None:
+                    col.write(row + text.replace("\n", "\n\x1b[K"))
+                    sys.stderr.flush()
+                new = edit_line(fd, put, "rename to: ", pdf.name, path_choices)
+                note = ""
+                if new is not None and new.strip() and new.strip() != pdf.name:
+                    try:
+                        now = rename_pdf(pdf, new.strip())
+                        changes.renamed(pdf, now)
+                        pane.drawings.renamed(pdf, now)
+                        pane.pdf = pdf = now
+                        note = f"renamed: {now} -- u takes it back"
+                    except PdfError as e:
+                        note = f"refused: {e.text}"
+                pane.show(pdf, pane.page)
+                shown = (-1, -1.0, -1)
+            elif k == "T":
+                to_trash(s, pdf)
+                said.append(f"{pdf} -> the Trash")
+                return 0
+            elif k == "P":
+                col.write(f"\x1b[6;{pane.at.x0}H\x1b[K    > the print dialog is in Preview")
+                sys.stderr.flush()
+                try:
+                    note = print_pdf(s, pdf)
+                except PdfError as e:
+                    note = f"refused: {e.text}"
+                shown = (-1, -1.0, -1)
+            elif not pane.act(k):
+                sys.stderr.write("\a")
+                sys.stderr.flush()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        said = changes.end() + said
+        pane.end()
+        for x in said:
+            print(x, file=sys.stderr, flush=True)
+
+
+HELP: Final = f"""\
+usage: {SCRIPT_NAME} [OPTIONS] <FILE>                    view its pages
+       {SCRIPT_NAME} [OPTIONS] pages <FILE>              every page small: reorder them
+       {SCRIPT_NAME} [OPTIONS] reorder <MOVE>.. <FILE>   p9a5: page 9 after page 5; p8b3: 8
+                                                   before 3; p9-11a5: pages 9 to 11
+       {SCRIPT_NAME} [OPTIONS] rename <FILE> <NEW>       a bare NEW stays in its folder, keeps its .pdf
+       {SCRIPT_NAME} [OPTIONS] trash <FILE>..            to the Trash
+       {SCRIPT_NAME} [OPTIONS] print <FILE>              its print dialog (Preview's)
+                  any verb takes its FILE first too: {SCRIPT_NAME} <FILE> reorder p9a5
+
+Shows a PDF's pages in iTerm2 or ShellFish: the whole screen, as `less`
+takes it -- the page on the left, trimmed to what is printed on it and as
+tall as the window, its name and number beside it. After q the screen is as
+it was.
+
+MOVES  name pages by the numbers shown: several on one line all by the
+  numbers before any of them moved (p9a5 p8b3: 9 after 5, 8 right before 3).
+  A page the file has not, or a move onto its own pages: refused, nothing moves.
+  The file is written whole beside itself by qpdf, then takes its place in
+  one rename; a rename never goes over a file, nor into a folder that is not
+  there. The version a change replaces goes to the Trash (TRASH) -- in the
+  viewer only when it ends, so u can take changes back. What a run that
+  ended early left beside a file goes to the Trash when it is next viewed.
+
+VIEWER KEYS  PageDown PageUp  the next / previous page (Fn+Down, Fn+Up)
+             + = - 0          zoom in, out, fit again -- around the middle
+             arrows           pan PAN_STEP of what is shown, to the page's edge
+             o                the overview: every page small, its number under it;
+                              a move typed, then Enter (Enter alone or Esc: back)
+             r                rename (an edit line; Tab completes, Tab-Tab lists)
+             T                to the Trash, and the viewer ends
+             P                its print dialog (Preview's), PRINT_TIMEOUT
+             u                take back the last change -- a reorder, a rename
+             q                quit
+  The first picture of a page is a quick blurry one only while the sharp one
+  is not ready; the pages beside it are drawn behind the one shown. Inside
+  tmux (iTerm2's) it needs `set -g allow-passthrough on`. Another terminal:
+  Quick Look. Which terminal draws: my-term's my_term.py, beside this file.
+
+OPTIONS  -Q quiet  -V verbose (the first picture's time)  -D debug
+         --config <FILE>  -h help
+ADMIN    --create-config [<FILE>]  --version  --run-tests [<FILTER>]
+
+CONFIG  KEY="value" lines, read and never run -- the first found of
+  $MY_PDF_CONFIG, --config <FILE>, $CONFIG_SEARCH_DIR/{SCRIPT_NAME}.conf (or
+  {SCRIPT_NAME}; read from the trees then: CONFIG_OFFER_DIR's, then
+  CONFIG_LOCAL_DIR's, which wins key by key), ~/.{SCRIPT_NAME}.conf,
+  /etc/{SCRIPT_NAME}.conf, /usr/local/etc/{SCRIPT_NAME}.conf; none: the
+  defaults --create-config prints. {SITE_CONF}, when there, is read first.
+
+AS A MODULE  another tool loads this file and embeds its Pane (API {API}): the
+  page beside its own text, the page keys with it -- my-docs' sort does.
+
+EXIT  0 done; 2 an error -- one line, ERROR <code>; 130 Ctrl-C; 70 a bug --
+      one line, the trace in a file
+NEEDS mutool (brew mupdf-tools), qpdf"""
+
+
+def build_id() -> str:
+    """The exact bytes run, 12 digits of a sha-256: this file and my_term.py, the copy's part."""
+    import hashlib
+    h = hashlib.sha256()
+    for f in (os.path.realpath(__file__), my_term_file()):
+        if f is not None:
+            with open(f, "rb") as fh:
+                h.update(fh.read())
+    return h.hexdigest()[:12]
+
+
+def version_line() -> str:
+    """Version, the commit of the file's last change (in a checkout -- a
+    deployed copy has none) and the build id of the exact bytes; in the
+    container, so no release marker. The link is followed first."""
+    me = os.path.realpath(__file__)
+    commit = "no checkout"
+    try:
+        r = subprocess.run(["git", "-C", os.path.dirname(me), "log", "-1", "--format=%h", "--", os.path.basename(me)],
+                           capture_output=True, text=True, timeout=10)
+        if r.returncode == 0 and r.stdout.strip():
+            dirty = subprocess.run(["git", "-C", os.path.dirname(me), "diff", "--quiet", "HEAD", "--", os.path.basename(me)],
+                                   capture_output=True, timeout=10).returncode
+            commit = "commit " + r.stdout.strip() + ("+edits" if dirty else "")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return f"{SCRIPT_NAME} {SCRIPT_VERSION} ({commit}, build {build_id()})"
+
+
+def create_config(target: str | None) -> int:
+    if target is None:
+        sys.stdout.write(DEFAULT_CONFIG)
+        return 0
+    try:
+        with open(target, "x", encoding="utf-8") as f:
+            f.write(DEFAULT_CONFIG)
+    except FileExistsError:
+        err("030", f"{target} exists -- never written over (compare: {SCRIPT_NAME} --create-config | diff - {target})")
+    OUT.result(f" >>> wrote the default config to {target}")
+    return 0
+
+
+VERBS: Final = ("pages", "reorder", "rename", "trash", "print", "diag")
+DIAG_BLOCKS: Final = ("complete",)
+
+
+@dataclass
+class Cli:
+    command: str = "help"               # view, diag, help, version, tests, create-config
+    words: list[str] = field(default_factory=lambda: [])
+    config: str | None = None
+    quiet: bool = False
+    vrb: bool = False
+    dbg: bool = False
+
+
+def parse_cli(argv: Sequence[str]) -> Cli:
+    """Options anywhere before `--`; the first other word is a verb, or the FILE to view."""
+    c = Cli()
+    it = iter(argv)
+    ended = False
+    literal = -1                          # the words from here on came after `--`: never a verb
+    for a in it:
+        if ended or not a.startswith("-") or a == "-":
+            c.words.append(a)
+            continue
+        key, eq, val = a.partition("=")
+        if a == "--":
+            ended, literal = True, len(c.words)
+        elif a in ("-Q", "--quiet"):
+            c.quiet = True
+        elif a in ("-V", "--verbose"):
+            c.vrb = True
+        elif a in ("-D", "--debug"):
+            c.dbg = True
+        elif key == "--config":
+            v = val if eq else next(it, None)
+            if not v:
+                err("040", f"--config needs a value ({SCRIPT_NAME} --help)")
+            c.config = v
+        elif a in ("-h", "--help"):
+            c.command = "help"
+            return c
+        elif a == "--version":
+            c.command = "version"
+            return c
+        elif a == "--run-tests":
+            c.command = "tests"
+            c.words = list(it)[:1]
+            return c
+        elif key == "--create-config":
+            c.command = "create-config"
+            c.words = [val] if eq else list(it)[:1]
+            return c
+        else:
+            verb = a.lstrip("-")
+            hint = f" -- you mean `{SCRIPT_NAME} {verb}`" if verb in VERBS else f" ({SCRIPT_NAME} --help)"
+            err("041", f"no such option '{a}'{hint}")
+    w = c.words
+    verb_at = 0 if w and w[0] in VERBS and literal != 0 else \
+        1 if len(w) > 1 and w[1] in VERBS and w[1] != "diag" and literal not in (0, 1) else -1
+    if verb_at >= 0:                      # the verb first, or the FILE first then the verb: one rule for every verb
+        c.command, c.words = w[verb_at], w[:verb_at] + w[verb_at + 1:]
+    elif w:
+        c.command = "view"
+    if c.command in ("view", "pages") and len(c.words) != 1:
+        err("042", f"{c.command}: one FILE, not {len(c.words)} ({SCRIPT_NAME} --help)")
+    return c
+
+
+def complete(words: Sequence[str]) -> list[str]:
+    """What Tab offers after `my-pdf` and WORDS -- the last one the one typed:
+    options after a dash, else PDF files, folders and the verbs."""
+    cur = words[-1] if words else ""
+    if cur.startswith("-"):
+        return [o for o in ("-Q", "-V", "-D", "--config", "--help", "--version", "--create-config", "--run-tests") if o.startswith(cur)]
+    if len(words) > 1:
+        return []
+    head, _, part = cur.rpartition("/")
+    base = os.path.expanduser(head) if head else "."
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        names = []
+    got: list[str] = []
+    for n in names:
+        if not n.startswith(part) or n.startswith("."):
+            continue
+        shown = f"{head}/{n}" if head else n
+        if os.path.isdir(os.path.join(base, n)):
+            got.append(shown + "/")
+        elif n.lower().endswith(".pdf"):
+            got.append(shown)
+    return got + [v for v in VERBS if v.startswith(cur)]
+
+
+ZSH_COMPLETION: Final = f'''\
+#compdef {SCRIPT_NAME}
+# written by {SCRIPT_NAME} itself on every run -- an edit here is overwritten.
+# Every candidate comes from `{SCRIPT_NAME} diag complete`, so the completion
+# and the tool cannot disagree; a folder/ gets no space after it.
+_{SCRIPT_NAME}() {{
+  local -a all open plain
+  all=("${{(@f)$({SCRIPT_NAME} diag complete -- "${{(@)words[2,CURRENT]}}" 2>/dev/null)}}")
+  all=(${{all:#}})
+  open=(${{(M)all:#*/}})
+  plain=(${{all:#*/}})
+  (( ${{#plain}} )) && compadd -- "${{plain[@]}}"
+  (( ${{#open}} )) && compadd -S '' -- "${{open[@]}}"
+  return 0
+}}
+_{SCRIPT_NAME} "$@"
+'''
+
+
+def install_completion(home: Path) -> None:
+    """On every run, best-effort -- never ends a run: the completion file in
+    ~/.zsh/completions replaced when it differs (mode 644: compinit ignores
+    a 600 file silently), ~/.zcompdump* removed then; ~/.zshrc gets the
+    fpath line once."""
+    try:
+        target = home / ".zsh" / "completions" / f"_{SCRIPT_NAME}"
+        if not (target.is_file() and target.read_text(encoding="utf-8") == ZSH_COMPLETION):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_name(target.name + ".new")
+            tmp.write_text(ZSH_COMPLETION, encoding="utf-8")
+            tmp.chmod(0o644)
+            os.replace(tmp, target)
+            for dump in home.glob(".zcompdump*"):
+                dump.unlink(missing_ok=True)
+        rc = home / ".zshrc"
+        text = rc.read_text(encoding="utf-8") if rc.is_file() else ""
+        if "~/.zsh/completions" not in text:
+            with rc.open("a", encoding="utf-8") as f:
+                f.write("\nfpath=(~/.zsh/completions $fpath)\nautoload -Uz compinit && compinit\n")
+    except OSError:
+        pass
+
+
+def trace_file() -> Path:
+    import pwd
+    import tempfile
+    user = pwd.getpwuid(os.geteuid()).pw_name
+    try:
+        base = _site().get("LOG_BASE_DIR", "/var/log")
+    except PdfError:
+        base = "/var/log"
+    folder = Path(base) / user
+    if not os.access(folder, os.W_OK):
+        folder = Path(tempfile.gettempdir())
+    return folder / f"{SCRIPT_NAME}.{time.strftime('%Y-%m-%d_%H%M%S')}.{os.getpid()}.trace"
+
+
+def run(argv: Sequence[str]) -> int:
+    c = parse_cli(argv)
+    OUT.quiet, OUT.vrb, OUT.dbg_on = c.quiet and not (c.vrb or c.dbg), c.vrb or c.dbg, c.dbg
+    if c.command == "help":
+        OUT.result(HELP)
+        return 0
+    if c.command == "version":
+        OUT.result(version_line())
+        return 0
+    if c.command == "tests":
+        return run_tests(c.words[0] if c.words else "")
+    if c.command == "create-config":
+        return create_config(c.words[0] if c.words else None)
+    if c.command == "diag":
+        if c.words[:1] == ["complete"]:
+            words = c.words[1:]
+            words = words[1:] if words[:1] == ["--"] else words
+            for x in complete(words or [""]):
+                OUT.result(x)
+            return 0
+        err("043", f"diag needs a block: {', '.join(DIAG_BLOCKS)} ({SCRIPT_NAME} --help)")
+    install_completion(Path.home())
+    s = load_settings(c.config)
+    if c.command == "reorder":
+        return cmd_reorder(s, c.words)
+    if c.command == "rename":
+        return cmd_rename(c.words)
+    if c.command == "trash":
+        return cmd_trash(s, c.words)
+    if c.command == "print":
+        return cmd_print(s, c.words)
+    return view(s, Path(c.words[0]), c.command == "pages")
+
+
+def main(argv: Sequence[str]) -> int:
+    """Every way a run ends: 0; 2 with ONE error line; 130 Ctrl-C; 70 and a trace file on a bug -- never a traceback."""
+    try:
+        return run(argv)
+    except PdfError as e:
+        OUT.error(f"ERROR {e.code} [2]: {e.text}")
+        return 2
+    except KeyboardInterrupt:
+        OUT.error(f"{SCRIPT_NAME}: interrupted (Ctrl-C) while {_phase} -- nothing was changed")
+        return 130
+    except BrokenPipeError:
+        return 0
+    except Exception as e:   # a bug: one line here, the trace in a file  # noqa: BLE001
+        import traceback
+        where = trace_file()
+        try:
+            where.write_text(f"{version_line()}\nargv: {list(argv)}\n\n{traceback.format_exc()}", encoding="utf-8")
+        except OSError:
+            where = Path("(not written)")
+        OUT.error(f"ERROR 050 [70]: unexpected {type(e).__name__} while {_phase} -- the trace: {where}")
+        return 70
+
+
+# --- 7. --run-tests ---------------------------------------------------------------
+
+@dataclass
+class T:
+    """One test's state: its temp folder, what failed."""
+
+    dir: Path
+    bad: list[str] = field(default_factory=lambda: [])
+
+    def check(self, ok: bool, what: str) -> None:
+        if not ok:
+            self.bad.append(what)
+
+    def run(self, argv: Sequence[str]) -> tuple[int, str, str]:
+        """main(ARGV) in this process: its rc, stdout and stderr."""
+        old_out, old_err = sys.stdout, sys.stderr
+        out, errs = io.StringIO(), io.StringIO()
+        sys.stdout, sys.stderr = out, errs
+        try:
+            rc = main(argv)
+            return rc, out.getvalue(), errs.getvalue()
+        finally:
+            sys.stdout, sys.stderr = old_out, old_err
+            OUT.__init__()
+
+
+def _pnm(w: int, h: int, dark: Sequence[tuple[int, int]], channels: int = 1) -> bytes:
+    """A W x H white PNM (P5, or P6 with CHANNELS 3), the pixels DARK black."""
+    px = bytearray(b"\xff" * (w * h * channels))
+    for x, y in dark:
+        i = (y * w + x) * channels
+        px[i:i + channels] = b"\0" * channels
+    return f"P{5 if channels == 1 else 6}\n{w} {h}\n255\n".encode() + bytes(px)
+
+
+def _stub_mutool(t: T, sleep: Mapping[int, float] | None = None, band: bool = False) -> Settings:
+    """Settings whose mutool is a stand-in: `draw ... -h H ... -o - FILE PAGE`
+    writes an H-high grey PNM (2:3) with a dark square in its middle (BAND: a
+    wide band across it, a tenth of its height), after SLEEP[H] seconds; each
+    call recorded in t.dir/mutool.calls. Its qpdf counts 3 pages."""
+    import json
+    naps = json.dumps({str(k): v for k, v in (sleep or {}).items()})
+    stub = t.dir / "mutool"
+    stub.write_text(f"""#!/usr/bin/env python3 -I
+import sys, time, json
+a = sys.argv[1:]
+open({str(t.dir / 'mutool.calls')!r}, "a").write(" ".join(a) + "\\n")
+h = int(a[a.index("-h") + 1])
+time.sleep(json.loads({naps!r}).get(str(h), 0))
+w = max(4, h * 2 // 3)
+px = bytearray(b"\\xff" * (w * h))
+y0, y1, x0, x1 = (h // 2 - h // 20, h // 2 + h // 20, w // 20, w - w // 20) if {band!r} else (h // 4, 3 * h // 4, w // 4, 3 * w // 4)
+for y in range(y0, y1):
+    px[y * w + x0:y * w + x1] = bytes(x1 - x0)
+sys.stdout.buffer.write(f"P5\\n{{w}} {{h}}\\n255\\n".encode() + bytes(px))
+""", encoding="utf-8")
+    stub.chmod(0o755)
+    qpdf = t.dir / "qpdf"
+    qpdf.write_text("#!/bin/sh\necho 3\n", encoding="utf-8")
+    qpdf.chmod(0o755)
+    return dataclasses.replace(DEFAULTS, mutool=str(stub), qpdf=str(qpdf))
+
+
+_PICTURE: Final = re.compile(r"<picture (\d+)x(\d+) (\d+)x(\d+)px up (\d+) col (\d+)>")
+
+
+def _picture(_term: Terminal | None, data: bytes, cols: int, rows: int, up: int, col: int) -> bool:
+    """A picture drawn, as a test reads it (_PICTURE): its cells, its pixels, its place."""
+    import struct
+    w, h = struct.unpack(">II", data[16:24])
+    sys.stderr.write(f"<picture {cols}x{rows} {w}x{h}px up {up} col {col}>")
+    return True
+
+
+def _screen(body: Callable[[io.StringIO], None]) -> str:
+    """BODY run with a 160 x 40 terminal of 10 x 20-pixel cells, its stderr a
+    StringIO, each picture a _PICTURE line in it -- what it wrote."""
+    old_err, old_size, old_picture = sys.stderr, SEAMS.screen_size, SEAMS.picture
+    cap = io.StringIO()
+    sys.stderr = cap
+    SEAMS.screen_size, SEAMS.picture = (lambda: (160, 40, 1600, 800)), _picture
+    try:
+        body(cap)
+    finally:
+        sys.stderr, SEAMS.screen_size, SEAMS.picture = old_err, old_size, old_picture
+    return cap.getvalue()
+
+
+def _settled(pane: Pane) -> None:
+    """The page's sharp drawing in and drawn: a later picture is the test's own."""
+    until = time.time() + 10
+    while pane.pdf is not None and pane.shown_height < pane.sharp() and time.time() < until:
+        time.sleep(0.02)
+        pane.refresh()
+
+
+def _pane(s: Settings) -> Pane:
+    pane = Pane(s)
+    pane.started, pane.cell = True, (20.0, 10.0)
+    return pane
+
+
+def t_ctrl_c_while_starting(t: T) -> None:
+    """Ctrl-C while the module still loads: the one line, rc 130, nothing on stdout."""
+    src = Path(os.path.realpath(__file__)).read_text(encoding="utf-8")
+    mark = "import dataclasses\n"
+    probe = t.dir / "start.py"
+    probe.write_text(src.replace(mark, "os.kill(os.getpid(), signal.SIGINT)\n" + mark, 1), encoding="utf-8")
+    r = subprocess.run([sys.executable, "-I", "-S", str(probe), "--version"], capture_output=True, timeout=60)
+    said = r.stderr.decode()
+    t.check(r.returncode == 130 and r.stdout == b"" and said == "my-pdf: interrupted (Ctrl-C) while starting -- nothing ran\n",
+            f"rc {r.returncode} {r.stdout!r} {said!r}")
+
+
+def t_no_my_term(t: T) -> None:
+    """A clone without my-term beside it: ERROR 007 says what to clone, in
+    words a stranger has -- no deploy tool, no commit of another repository."""
+    clone = t.dir / "clone"
+    clone.mkdir()
+    copy = clone / SCRIPT_NAME
+    copy.write_text(Path(os.path.realpath(__file__)).read_text(encoding="utf-8"), encoding="utf-8")
+    probe = t.dir / "probe.py"
+    probe.write_text("import importlib.machinery, importlib.util, sys\n"
+                     "loader = importlib.machinery.SourceFileLoader('my_pdf', sys.argv[1])\n"
+                     "spec = importlib.util.spec_from_loader('my_pdf', loader)\n"
+                     "m = importlib.util.module_from_spec(spec)\n"
+                     "sys.modules['my_pdf'] = m\n"
+                     "loader.exec_module(m)\n"
+                     "try:\n"
+                     "    m.terminal()\n"
+                     "except m.PdfError as e:\n"
+                     "    print(e)\n", encoding="utf-8")
+    r = subprocess.run([sys.executable, "-I", "-S", str(probe), str(copy)], capture_output=True, text=True, timeout=60)
+    said = r.stdout.strip()
+    t.check(said.startswith(f"007: no {MY_TERM} beside {copy} ") and f"clone my-term ({MY_TERM_HOME})" in said,
+            f"rc {r.returncode} {said!r} {r.stderr!r}")
+    t.check(not re.search(r"rollout|\+\+|\b[0-9a-f]{7,}\b", said.replace(str(copy), "")), f"a word of this site's deployment: {said!r}")
+
+
+def t_column_beside_page(t: T) -> None:
+    """Nothing written beside the page lands on it: a long line wraps at the
+    page's edge, never at column 1, and goes on two spaces in; CR and newline go to the edge; `clear to
+    the screen's end` clears the column alone; a tab stops inside; a cursor
+    move is counted, its row too -- a newline on the last row moves the
+    screen up, counted."""
+    buf = io.StringIO()
+    at = ColumnAt(x0=11, width=8, rows=3)
+    Column(buf, at).write("abcdefghij\nxy\r12\x1b[J\tz")
+    home = "\x1b[11G"
+    want = ("abcdefgh\n" + home + "  ij\n" + home + "xy" + home + "12" + "\x1b7\x1b[K" + f"\x1b[B{home}\x1b[K" * 3 + "\x1b8"
+            + "      \n" + home + "  z")
+    t.check(buf.getvalue() == want and (at.col, at.row, at.scrolled) == (3, 3, 1),
+            f"{buf.getvalue()!r} col {at.col} row {at.row} scrolled {at.scrolled}")
+    Column(buf, at).write("\r\x1b[3Cab")
+    t.check(at.col == 5, f"ESC[3C counted: col {at.col}")
+    Column(buf, at).write("\x1b[2;13H\x1b7\x1b[A\x1b[5B")
+    t.check((at.row, at.col) == (3, 2), f"ESC[2;13H, ESC[A, ESC[5B: row {at.row} col {at.col}")
+    Column(buf, at).write("\x1b8")
+    t.check((at.row, at.col) == (2, 2), f"ESC 8 back where ESC 7 was: row {at.row} col {at.col}")
+
+
+def t_pnm_and_box(t: T) -> None:
+    """mutool's PNM read whole (grey and RGB, a comment line too); the page
+    trimmed to what is on it -- a dark square found with 1% around it, a
+    lone speck no content; what is cut short an ERROR."""
+    square = [(x, y) for x in range(50, 150) for y in range(50, 150)]
+    for ch in (1, 3):
+        px = parse_pnm(_pnm(200, 200, [*square, (199, 0)], ch))
+        l, tp, r, b = content_box(px)
+        t.check(px.channels == ch and abs(l - 0.24) < 0.011 and abs(tp - 0.24) < 0.011 and abs(r - 0.76) < 0.011
+                and abs(b - 0.76) < 0.011, f"channels {ch}: {(l, tp, r, b)}")
+    t.check(content_box(parse_pnm(_pnm(100, 100, [(3, 3)]))) == (0.0, 0.0, 1.0, 1.0), "a speck: the whole page")
+    t.check(parse_pnm(b"P5\n# made\n2 1\n255\n\x00\xff").data == b"\x00\xff", "a comment line")
+    try:
+        parse_pnm(b"P5\n2 2\n255\n\x00")
+        t.check(False, "a short picture refused")
+    except PdfError as e:
+        t.check(e.code == "011", e.code)
+
+
+def t_png_valid(t: T) -> None:
+    """The PNG written decodes back to the same pixels: its chunks and CRCs
+    right, every row with filter 0 -- RGB, and a crop's."""
+    import struct
+    import zlib
+    px = parse_pnm(_pnm(7, 5, [(1, 1), (6, 4)], 3))
+    for p in (px, crop(px, 1, 1, 6, 4)):
+        data = png(p)
+        t.check(data[:8] == b"\x89PNG\r\n\x1a\n", "signature")
+        pos = 8
+        chunks: dict[bytes, bytes] = {}
+        while pos < len(data):
+            n = struct.unpack(">I", data[pos:pos + 4])[0]
+            kind, body = data[pos + 4:pos + 8], data[pos + 8:pos + 8 + n]
+            crc = struct.unpack(">I", data[pos + 8 + n:pos + 12 + n])[0]
+            t.check(crc == zlib.crc32(kind + body) & 0xFFFFFFFF, f"{kind!r} crc")
+            chunks[kind] = body
+            pos += 12 + n
+        w, h = struct.unpack(">II", chunks[b"IHDR"][:8])
+        raw = zlib.decompress(chunks[b"IDAT"])
+        rs = w * p.channels
+        rows = b"".join(raw[y * (rs + 1) + 1:(y + 1) * (rs + 1)] for y in range(h))
+        t.check((w, h) == (p.width, p.height) and rows == p.data and all(raw[y * (rs + 1)] == 0 for y in range(h)),
+                f"{w}x{h} round trip")
+
+
+def t_draw_in_memory(t: T) -> None:
+    """A page drawn by mutool into memory -- `-o -`, no file -- at the
+    height asked; a missing mutool names what to install."""
+    s = _stub_mutool(t)
+    px = draw(s, t.dir / "x.pdf", 2, 120)
+    t.check(px.height == 120 and px.channels == 1, f"{px.width}x{px.height}")
+    calls = (t.dir / "mutool.calls").read_text(encoding="utf-8").split()
+    t.check(calls[:2] == ["draw", "-q"] and calls[calls.index("-o") + 1] == "-", f"{calls}")
+    try:
+        draw(dataclasses.replace(s, mutool=str(t.dir / "none")), t.dir / "x.pdf", 1, 100)
+        t.check(False, "no mutool refused")
+    except PdfError as e:
+        t.check(e.code == "012" and "mupdf-tools" in e.text, e.text)
+
+
+def t_page_keys(t: T) -> None:
+    """The page keys: + zooms around the middle, an arrow pans PAN_STEP of
+    what is shown and stops at the page's edge (at 1.25x the middle ranges
+    0.4-0.6, to the pixel of the drawing in hand: the quick BLURRY one
+    measures the edge at 0.599), 0 fits again, PageDown and PageUp turn the
+    page and stop at the last; any other key is no page key; each zoom or
+    pan draws the page over the last -- never a clear. Both with the sharp
+    drawing slow (the quick one in hand) and with it drawn."""
+    def run(slow: float) -> None:
+        d = t.dir / f"run{slow}"
+        d.mkdir()
+        tt = T(d)
+        pane = _pane(_stub_mutool(tt))
+        seen: list[tuple[int, float, float]] = []
+        zooming = [""]
+
+        def body(cap: io.StringIO) -> None:
+            if slow:
+                pane.lay_out()
+                fit = pane.sharp()
+                pane.z = pane.s.zoom_step
+                naps = {fit: slow, pane.sharp(): slow}
+                pane.z = 1.0
+                pane.s = pane.drawings.s = _stub_mutool(tt, naps)
+            pane.show(d / "x.pdf")
+            if not slow:
+                _settled(pane)
+            pane.pages = 3
+            cap.seek(0)
+            cap.truncate()
+            for k in ("+", "\x1b[C", "\x1b[C", "\x1b[D", "0"):
+                t.check(pane.act(k), f"{k!r} is a page key")
+                seen.append((pane.page, round(pane.z, 3), round(pane.cx, 2)))
+            zooming[0] = cap.getvalue()
+            for k in (PAGE_DOWN, PAGE_DOWN, PAGE_DOWN, PAGE_UP):
+                pane.act(k)
+                seen.append((pane.page, pane.z, pane.cx))
+            t.check(not pane.act("q") and not pane.act("a"), "q and a are no page keys")
+        drawn = _screen(body)
+        case = "sharp slow" if slow else "sharp drawn"
+        t.check(seen[:5] == [(1, 1.25, 0.5), (1, 1.25, 0.6), (1, 1.25, 0.6), (1, 1.25, 0.4), (1, 1.0, 0.5)],
+                f"{case}: zoom and pan: {seen[:5]}")
+        t.check([x[0] for x in seen[5:]] == [2, 3, 3, 2] and "\a" in drawn,
+                f"{case}: pages, the last a bell: {[x[0] for x in seen[5:]]}")
+        t.check(zooming[0].count("<picture ") == 5 and "\x1b[2J" not in zooming[0],
+                f"{case}: 5 draws, no clear: {zooming[0].count('<picture ')}")
+    for slow in (1.5, 0.0):
+        run(slow)
+
+
+def t_picture_box_shape(t: T) -> None:
+    """kitty's protocol stretches a picture to its cells, so each has their
+    shape: a page printed in a wide band -- wider than the column leaves
+    room for -- is shown whole, white above and below, zoomed and panned
+    too, from the cursor's row; the overview's small pages likewise."""
+    pane = _pane(_stub_mutool(t, band=True))
+
+    def body(_cap: io.StringIO) -> None:
+        pane.show(t.dir / "x.pdf")
+        _settled(pane)
+        pane.act("+")
+        pane.act("\x1b[C")
+    pics = _PICTURE.findall(_screen(body))
+    t.check(len(pics) >= 3 and all(m[:2] == (str(160 - pane.s.text_min), "39") and m[4:] == ("0", "1") for m in pics),
+            f"as wide as the column leaves, from the top: {pics}")
+    for cols, rows, pw, ph, _, _ in pics:
+        want = int(cols) * 10 / (int(rows) * 20)
+        t.check(abs(int(pw) / int(ph) - want) / want < 0.02, f"{cols}x{rows} cells, {pw}x{ph} px: {want:.3f} wanted")
+    f = frame(draw(pane.s, t.dir / "x.pdf", 1, 300), 0.6)
+    t.check(abs(f.part.width / f.part.height - 0.6) < 0.02, f"a small page for 0.6: {f.part.width}x{f.part.height}")
+
+
+def t_column_kept(t: T) -> None:
+    """TODO A: a sharper drawing of another shape, come after the host wrote
+    beside the page, never clears the screen nor moves the column: the page
+    fits into what is left of it, the strip it gives up erased, the host's
+    text kept."""
+    pane = _pane(_stub_mutool(t))
+    pdf = t.dir / "x.pdf"
+    got: dict[str, str] = {}
+    x0s: list[int] = []
+
+    def body(cap: io.StringIO) -> None:
+        pane.show(pdf)
+        _settled(pane)
+        x0s.append(pane.at.x0)
+        pane.column(cap).write("Which folder?\n> ")
+        mark = len(cap.getvalue())
+        bar = [(x, y) for x in range(190, 211) for y in range(300, 2700)]
+        with pane.drawings.cond:
+            pane.drawings.done[(pdf, 1, 3000)] = parse_pnm(_pnm(400, 3000, bar))
+        pane.refresh()
+        x0s.append(pane.at.x0)
+        got["after"] = cap.getvalue()[mark:]
+    _screen(body)
+    after = got["after"]
+    pics = _PICTURE.findall(after)
+    t.check("\x1b[2J" not in after, f"no clear once the question is there: {after[:120]!r}")
+    t.check(len(x0s) == 2 and x0s[0] == x0s[1], f"the column stays: {x0s}")
+    t.check(len(pics) == 1 and int(pics[0][0]) < x0s[0] - 3 and pics[0][4] == "1"
+            and re.search(r"\x1b\[\d+;11H\x1b\[\d+X", after) is not None,
+            f"narrower, drawn from the cursor's row, the strip erased: {pics} {after[:160]!r}")
+
+
+def t_scroll_redraws(t: T) -> None:
+    """TODO A: a line written on the screen's last row moves the screen up,
+    the page with it; the page is drawn again at the top before the next
+    key, from the cursor's row the column kept."""
+    pane = _pane(_stub_mutool(t))
+    seen: list[list[tuple[str, ...]]] = []
+
+    def body(cap: io.StringIO) -> None:
+        pane.show(t.dir / "x.pdf")
+        _settled(pane)
+        seen.append(_PICTURE.findall(cap.getvalue()))
+        pane.column(cap).write(f"\x1b[{pane.at.rows - 1};{pane.at.x0}Hone\ntwo\nthree")
+        mark = len(cap.getvalue())
+        pane.refresh()
+        seen.append(_PICTURE.findall(cap.getvalue()[mark:]))
+        mark = len(cap.getvalue())
+        pane.refresh()
+        seen.append(_PICTURE.findall(cap.getvalue()[mark:]))
+    _screen(body)
+    t.check(len(seen) == 3 and bool(seen[0]) and all(m[4] == "0" for m in seen[0]), f"show draws from the top row: {seen[:1]}")
+    t.check(len(seen) == 3 and [m[4] for m in seen[1]] == ["39"], f"scrolled: drawn again, from the last row: {seen[1:2]}")
+    t.check(len(seen) == 3 and not seen[2], f"once: {seen[2:]}")
+
+
+def t_wait_draws_sharp(t: T) -> None:
+    """A host waiting for a key in Pane.wait sees the sharp drawing replace
+    the blurry one as soon as it is done -- before any key: my-docs' sort
+    blocked on its key, and the page stayed blurry."""
+    pane = _pane(_stub_mutool(t))
+    r, w = os.pipe()
+    seen: list[int] = []
+
+    def body(_cap: io.StringIO) -> None:
+        import threading as th
+        pane.lay_out()
+        pane.s = pane.drawings.s = _stub_mutool(t, {pane.sharp(): 1.0})
+        pane.show(t.dir / "x.pdf")
+        seen.append(pane.shown_height)
+
+        def key() -> None:
+            until = time.time() + 10
+            while (pane.drawings.best(t.dir / "x.pdf", 1) or Pixels(1, 1, 1, b"\0")).height <= BLURRY and time.time() < until:
+                time.sleep(0.02)
+            time.sleep(0.3)
+            os.write(w, b"x")
+        th.Thread(target=key, daemon=True).start()
+        pane.wait(r)
+        seen.append(pane.shown_height)
+    try:
+        _screen(body)
+    finally:
+        os.close(r)
+        os.close(w)
+    t.check(len(seen) == 2 and seen[0] == BLURRY and seen[1] > BLURRY, f"blurry first, sharp before the key: {seen}")
+
+
+def t_blurry_first_adaptive(t: T) -> None:
+    """The first picture: when the sharp drawing is slow, the blurry one
+    (BLURRY high) is shown first and the sharp one drawn over it when it
+    comes; when the sharp one is quick, only it is shown -- no switch."""
+    for slow in (1.5, 0.0):
+        d = t.dir / f"run{slow}"
+        d.mkdir()
+        tt = T(d)
+        got: list[int] = []
+
+        def body(_cap: io.StringIO) -> None:
+            pane = _pane(_stub_mutool(tt))
+            pane.lay_out()
+            naps = {pane.sharp(): slow} if slow else {BLURRY: 0.3}
+            pane.s = pane.drawings.s = _stub_mutool(tt, naps)
+            pane.show(d / "x.pdf")
+            got.append(pane.shown_height)
+            if slow:
+                until = time.time() + 10
+                while pane.shown_height <= BLURRY and time.time() < until:
+                    time.sleep(0.05)
+                    pane.refresh()
+                got.append(pane.shown_height)
+        _screen(body)
+        if slow:
+            t.check(got[:1] == [BLURRY] and len(got) == 2 and got[1] > BLURRY, f"slow sharp: blurry first, then sharp: {got}")
+        else:
+            t.check(len(got) == 1 and got[0] > BLURRY, f"quick sharp: only it: {got}")
+
+
+def t_embed_api(t: T) -> None:
+    """What a host uses is there and keeps its shape: API 3, Pane (of, start,
+    show, act, refresh, ahead, end, column, at), Column, ColumnAt,
+    PAGE_KEYS; Pane.of is None and why where the terminal draws no pictures."""
+    t.check(API == 3, f"API {API}")
+    for name in ("of", "start", "show", "act", "wait", "refresh", "ahead", "end", "column"):
+        t.check(callable(getattr(Pane, name, None)), f"Pane.{name}")
+    t.check(Pane(DEFAULTS).at == ColumnAt() and ColumnAt().indent == 2 and PAGE_DOWN in PAGE_KEYS, "at, its indent, PAGE_KEYS")
+    pane, why = Pane.of()
+    t.check(pane is None and why.endswith(", not the terminal"), f"a test's streams are no terminal: None, {why!r}")
+
+
+def t_pane_why(t: T) -> None:
+    """Pane.of's why, one per reason, with the value that decided it: a
+    stream that is no terminal (a pipe, a file, /dev/null, closed -- real fds), a terminal
+    other than iTerm2 and ShellFish (XTVERSION's answer, TERM_PROGRAM),
+    tmux without passthrough, ShellFish through tmux, a window too narrow
+    (iTerm2's Toggle Full Screen) or too low; the terminal asked before the
+    width -- Terminal.app at 60 columns is told it is not iTerm2. All
+    well: the pane and ""."""
+    my_term_file()
+    import my_term
+    r, w = os.pipe()
+    f = t.dir / "out"
+    with f.open("w") as fh:
+        t.check(_not_terminal(r) == "a pipe" and _not_terminal(fh.fileno()) == "a file", "a pipe, a file: said")
+    with open(os.devnull) as null:
+        t.check(_not_terminal(null.fileno()) == "a device", "/dev/null: a device")
+    os.close(r)
+    os.close(w)
+    t.check(_not_terminal(r) == "closed", "a closed fd: said")
+    old = SEAMS.not_terminal, SEAMS.terminal, SEAMS.screen_size, os.environ.get("TERM_PROGRAM")
+    streams: dict[int, str] = {}
+    shown: list[Terminal] = []
+    size = [(160, 40)]
+    SEAMS.not_terminal = lambda fd: streams.get(fd, "")
+    SEAMS.terminal = lambda: shown[0]
+    SEAMS.screen_size = lambda: (*size[0], 0, 0)
+    os.environ["TERM_PROGRAM"] = "Apple_Terminal"
+    try:
+        def why(term: Terminal, cols: int = 160, rows: int = 40, **fds: str) -> str:
+            streams.clear()
+            streams.update({("stdin", "stdout", "stderr").index(k): v for k, v in fds.items()})
+            shown[:], size[0] = [term], (cols, rows)
+            return Pane.of()[1]
+        iterm = my_term.Terminal("iterm2", "iTerm2 3.7.9", False, False, True)
+        cases = (
+            (why(iterm, stdout="a pipe"), "stdout is a pipe, not the terminal"),
+            (why(iterm, stdin="a file"), "stdin is a file, not the terminal"),
+            (why(my_term.Terminal("other", "", False, False, True), cols=60),
+             "not iTerm2 or ShellFish (no XTVERSION answer, TERM_PROGRAM=Apple_Terminal)"),
+            (why(my_term.Terminal("other", "xterm 390", False, False, True)),
+             "not iTerm2 or ShellFish (XTVERSION 'xterm 390', TERM_PROGRAM=Apple_Terminal)"),
+            (why(my_term.Terminal("iterm2", "xterm-256color", True, False, True)),
+             "iTerm2 inside tmux, passthrough off -- set -g allow-passthrough on"),
+            (why(my_term.Terminal("shellfish", "ShellFish", True, True, True)),
+             "ShellFish inside tmux: not yet seen to draw through it"),
+            (why(iterm, cols=60), "window 60 columns, the page needs 80 -- make it wider (iTerm2: Toggle Full Screen)"),
+            (why(my_term.Terminal("shellfish", "Secure ShellFish 2026.35", False, False, True), cols=79),
+             "window 79 columns, the page needs 80 -- make it wider"),
+            (why(iterm, rows=9), "window 9 rows, the page needs 10 -- make it taller"),
+            (why(iterm, cols=80, rows=10), ""),
+        )
+        for got, want in cases:
+            t.check(got == want, f"{got!r}, not {want!r}")
+        t.check(Pane.of()[0] is not None, "all well: the pane")
+    finally:
+        SEAMS.not_terminal, SEAMS.terminal, SEAMS.screen_size = old[:3]
+        if old[3] is None:
+            os.environ.pop("TERM_PROGRAM", None)
+        else:
+            os.environ["TERM_PROGRAM"] = old[3]
+
+
+def t_config(t: T) -> None:
+    """The config: --create-config prints the defaults, and writes them to a
+    FILE never written over; --config's file read; an unknown key, a value
+    out of bounds, a line that is no KEY="value" each an ERROR. No default
+    names a path of the site SITE_CONF is in: a clone elsewhere works."""
+    rc, out, _ = t.run(["--create-config"])
+    t.check(rc == 0 and out == DEFAULT_CONFIG, "printed")
+    site = "/" + SITE_CONF.split("/")[1] + "/"
+    printed = _pairs(DEFAULT_CONFIG, "the defaults")
+    built_in = {"MUTOOL": DEFAULTS.mutool, "QPDF": DEFAULTS.qpdf, "TRASH": DEFAULTS.trash}
+    t.check(not [v for v in (*printed.values(), *built_in.values()) if site in v], f"a default under {site}: {printed} {built_in}")
+    t.check(all(printed[k] == v for k, v in built_in.items()), f"the printed defaults and DEFAULTS differ: {printed} {built_in}")
+    f = t.dir / "c.conf"
+    rc, _, _ = t.run(["--create-config", str(f)])
+    rc2, _, errs = t.run(["--create-config", str(f)])
+    t.check(rc == 0 and f.read_text(encoding="utf-8") == DEFAULT_CONFIG and rc2 == 2 and "ERROR 030" in errs, f"{rc} {rc2} {errs!r}")
+    f.write_text('PAN_STEP="0.2"\n', encoding="utf-8")
+    t.check(load_settings(str(f)).pan_step == 0.2, "read")
+    for text, code in (('NOPE="1"\n', "006"), ('PAN_STEP="0"\n', "004"), ("PAN_STEP=1\n", "001")):
+        f.write_text(text, encoding="utf-8")
+        try:
+            load_settings(str(f))
+            t.check(False, f"{text!r} refused")
+        except PdfError as e:
+            t.check(e.code == code, f"{text!r}: {e.code}")
+
+
+def t_cli(t: T) -> None:
+    """The usage line starts as the house's: optional before mandatory;
+    --version names the build; a dashed verb is answered with the verb; two
+    files to view refused; a missing file one ERROR line, rc 2."""
+    rc, out, _ = t.run(["-h"])
+    t.check(rc == 0 and out.startswith(f"usage: {SCRIPT_NAME} [OPTIONS] <FILE>"), out[:80])
+    rc, out, _ = t.run(["--version"])
+    t.check(rc == 0 and re.match(r"my-pdf \d+\.\d+ \(.*build [0-9a-f]{12}\)", out) is not None, out)
+    rc, _, errs = t.run(["--diag"])
+    t.check(rc == 2 and "you mean `my-pdf diag`" in errs, errs)
+    rc, _, errs = t.run(["a.pdf", "b.pdf"])
+    t.check(rc == 2 and "ERROR 042" in errs, errs)
+    home = os.environ.get("HOME", "")
+    os.environ["HOME"] = str(t.dir)          # its completion goes into the test's folder
+    try:
+        rc, _, errs = t.run([str(t.dir / "none.pdf")])
+    finally:
+        os.environ["HOME"] = home
+    t.check(rc == 2 and errs.count("\n") == 1 and "ERROR 020" in errs, errs)
+
+
+def t_complete(t: T) -> None:
+    """Tab after my-pdf: PDF files and folders (a folder with its /), the
+    verbs; options after a dash -- from the tool itself."""
+    (t.dir / "a.pdf").write_bytes(b"%PDF")
+    (t.dir / "b.txt").write_text("x", encoding="utf-8")
+    (t.dir / "sub").mkdir()
+    here = os.getcwd()
+    os.chdir(t.dir)
+    try:
+        got = complete([""])
+    finally:
+        os.chdir(here)
+    t.check("a.pdf" in got and "sub/" in got and "b.txt" not in got and "diag" in got, f"{got}")
+    t.check(complete(["--ver"]) == ["--version"], f"{complete(['--ver'])}")
+
+
+def _stub_qpdf(t: T, pages: int = 12, fail: bool = False) -> Settings:
+    """Settings whose qpdf counts PAGES and writes `NEW <ranges>` to the file
+    after `--` (FAIL: a part of it, then rc 2), each call recorded; whose
+    Trash is t.dir/Trashed, each file moved there by name."""
+    qpdf = t.dir / "qpdf"
+    qpdf.write_text(f"""#!/bin/sh
+printf '%s\\n' "$*" >> {str(t.dir / 'qpdf.calls')!r}
+[ "$1" = --show-npages ] && {{ echo {pages}; exit 0; }}
+while [ "$1" != -- ]; do r=$1; shift; done
+{'printf PART > "$2"; exit 2' if fail else ''}
+printf 'NEW %s' "$r" > "$2"
+""", encoding="utf-8")
+    qpdf.chmod(0o755)
+    trash = t.dir / "trash"
+    trash.write_text(f"#!/bin/sh\nmkdir -p {str(t.dir / 'Trashed')!r} && mv \"$1\" {str(t.dir / 'Trashed')!r}/\n", encoding="utf-8")
+    trash.chmod(0o755)
+    return dataclasses.replace(DEFAULTS, qpdf=str(qpdf), trash=str(trash))
+
+
+def t_moves(t: T) -> None:
+    """Moves name pages by the numbers shown when typed: p9a5 p8b3 is pages
+    9 after 5 and 8 right before 3 (after 2), as numbered before either moved; a range moves
+    a run, also one a move before it broke up; a page the file has not, a
+    move onto its own pages, and what is no move are each an ERROR."""
+    order = reordered(12, [parse_move("p9a5"), parse_move("p8b3")])
+    t.check(order == [1, 2, 8, 3, 4, 5, 9, 6, 7, 10, 11, 12], f"p9a5 p8b3: {order}")
+    order = reordered(12, [parse_move("p9-11a5")])
+    t.check(order == [1, 2, 3, 4, 5, 9, 10, 11, 6, 7, 8, 12], f"p9-11a5: {order}")
+    order = reordered(12, [parse_move("p9a5"), parse_move("p8-10b3")])
+    t.check(order == [1, 2, 8, 9, 10, 3, 4, 5, 6, 7, 11, 12], f"p9a5 p8-10b3: {order}")
+    for word, moves, code in (("p13a5", 12, "061"), ("p3-5a4", 12, "062"), ("p9x5", 12, "060"), ("p5-3a1", 12, "060")):
+        try:
+            reordered(moves, [parse_move(word)])
+            t.check(False, f"{word} refused")
+        except PdfError as e:
+            t.check(e.code == code, f"{word}: {e.code} {e.text}")
+    t.check(ranges([1, 2, 3, 9, 10, 4]) == "1-3,9-10,4" and ranges([3, 1, 2]) == "3,1-2", ranges([1, 2, 3, 9, 10, 4]))
+
+
+def t_reorder_cli(t: T) -> None:
+    """`reorder`: the moves and the FILE in any order, the file first too;
+    qpdf writes the new order whole, it takes the file's place, the old one
+    goes to the Trash -- one line saying the order; nothing is left beside
+    the file. When qpdf fails, the file is untouched and nothing is left."""
+    s = _stub_qpdf(t)
+    pdf = t.dir / "r.pdf"
+    conf = t.dir / "c.conf"
+    conf.write_text(f'QPDF="{s.qpdf}"\nTRASH="{s.trash}"\n', encoding="utf-8")
+    home = os.environ.get("HOME", "")
+    os.environ["HOME"] = str(t.dir)
+    try:
+        for argv in (["reorder", "p9a5", str(pdf)], [str(pdf), "reorder", "p9a5"], ["reorder", str(pdf), "p9a5"]):
+            pdf.write_bytes(b"OLD")
+            rc, out, errs = t.run(["--config", str(conf), *argv])
+            trashed = sorted((t.dir / "Trashed").iterdir()) if (t.dir / "Trashed").is_dir() else []
+            t.check(rc == 0 and pdf.read_bytes() == b"NEW 1-5,9,6-8,10-12" and bool(trashed) and trashed[-1].read_bytes() == b"OLD"
+                    and out == f"{pdf} -> {pdf}  (pages 1 2 3 4 5 9 6 7 8 10 11 12; the old order to the Trash)\n"
+                    and not leftovers(pdf), f"{argv}: rc {rc} {out!r} {errs!r} {pdf.read_bytes()!r}")
+        bad = _stub_qpdf(t, fail=True)
+        conf.write_text(f'QPDF="{bad.qpdf}"\nTRASH="{bad.trash}"\n', encoding="utf-8")
+        pdf.write_bytes(b"OLD")
+        rc, out, errs = t.run(["--config", str(conf), "reorder", "p2a3", str(pdf)])
+        t.check(rc == 2 and "ERROR 064" in errs and pdf.read_bytes() == b"OLD" and not leftovers(pdf),
+                f"qpdf failing: rc {rc} {errs!r} {leftovers(pdf)}")
+        rc, _, errs = t.run(["--config", str(conf), "reorder", str(pdf)])
+        t.check(rc == 2 and "ERROR 069" in errs, f"no move: {errs!r}")
+    finally:
+        os.environ["HOME"] = home
+
+
+def t_changes_undo(t: T) -> None:
+    """The viewer's changes: each keeps the version it replaced beside the
+    file, hidden; u puts the newest back, then the one before; the end
+    gives what is still kept to the Trash, a line each."""
+    s = _stub_qpdf(t, pages=3)
+    pdf = t.dir / "u.pdf"
+    pdf.write_bytes(b"FIRST")
+    ch = Changes(s)
+    ch.keep(pdf, write_pages(s, pdf, [3, 1, 2]))
+    t.check(pdf.read_bytes() == b"NEW 3,1-2" and len(leftovers(pdf)) == 1, "written, the old one kept")
+    ch.keep(pdf, write_pages(s, pdf, [2, 3, 1]))
+    t.check(ch.undo() == pdf and pdf.read_bytes() == b"NEW 3,1-2", "u: the change before")
+    said = ch.end()
+    t.check(len(said) == 1 and "to the Trash" in said[0] and not leftovers(pdf)
+            and [x.read_bytes() for x in (t.dir / "Trashed").iterdir()] == [b"FIRST"], f"end: {said}")
+    t.check(ch.undo() is None, "nothing more to take back")
+
+
+def t_leftovers(t: T) -> None:
+    """What a run that ended early left beside a file -- an old version, a
+    half-written new one -- is found by its name, another file's not; the
+    viewer gives them to the Trash before it shows the file."""
+    pdf = t.dir / "x.pdf"
+    pdf.write_bytes(b"%PDF")
+    for n in (".x.pdf.my-pdf-old-1", ".x.pdf.my-pdf-new", ".y.pdf.my-pdf-old-1", ".x.pdf.my-pdf-old-z"):
+        (t.dir / n).write_bytes(b"x")
+    t.check([x.name for x in leftovers(pdf)] == [".x.pdf.my-pdf-new", ".x.pdf.my-pdf-old-1"], f"{leftovers(pdf)}")
+    s = _stub_qpdf(t)
+    old_ql, SEAMS.qlmanage = SEAMS.qlmanage, "/usr/bin/true"
+    try:
+        rc = view(s, pdf)
+    finally:
+        SEAMS.qlmanage = old_ql
+    t.check(rc == 0 and not leftovers(pdf) and sorted(x.name for x in (t.dir / "Trashed").iterdir())
+            == [".x.pdf.my-pdf-new", ".x.pdf.my-pdf-old-1"], f"the viewer gives them to the Trash first: {leftovers(pdf)}")
+
+
+def t_grid(t: T) -> None:
+    """The overview's pages are as large as lets them all fit, the last
+    three rows kept for the keys, what a move did, the move line; too many
+    for 3-row pages: 3-row pages, and PageDown for the rest."""
+    for n in (1, 12, 40):
+        g = grid(n, 160, 40, (20.0, 10.0))
+        t.check(g.per_row * g.rows >= n and g.rows * (g.h + 1) <= 37 and g.per_row * (g.w + 2) <= 160, f"{n}: {g}")
+    small = grid(12, 160, 40, (20.0, 10.0))
+    big = grid(1, 160, 40, (20.0, 10.0))
+    t.check(big.h > small.h, f"one page larger than twelve: {big} {small}")
+    g = grid(2000, 80, 24, (20.0, 10.0))
+    t.check(g.h == 3 and g.per_row * g.rows < 2000, f"too many: {g}")
+
+
+def t_overview_moves(t: T) -> None:
+    """The overview, driven by keys: a move typed and Enter writes the file
+    in the new order and draws the pages again; u takes it back; Enter on
+    an empty line goes back to the viewer."""
+    st = _stub_mutool(t)
+    s = dataclasses.replace(_stub_qpdf(t, pages=3), mutool=st.mutool)
+    pdf = t.dir / "o.pdf"
+    pdf.write_bytes(b"FIRST")
+    pane = _pane(s)
+    pane.pdf, pane.pages = pdf, 3
+    r, w = os.pipe()
+    seen: list[bytes] = []
+    try:
+        ch = Changes(s)
+
+        def body(_cap: io.StringIO) -> None:
+            import threading as th
+
+            def keys() -> None:
+                deadline = time.time() + 10
+                while pane.drawings.best(pdf, 1) is None and time.time() < deadline:
+                    time.sleep(0.05)
+                time.sleep(0.3)                          # the overview drawn again with its first page
+                os.write(w, b"p3b1\r")
+                while pdf.read_bytes() == b"FIRST" and time.time() < deadline:
+                    time.sleep(0.05)
+                seen.append(pdf.read_bytes())
+                os.write(w, b"u")
+                while pdf.read_bytes() != b"FIRST" and time.time() < deadline:
+                    time.sleep(0.05)
+                seen.append(pdf.read_bytes())
+                os.write(w, b"\r")
+            th.Thread(target=keys, daemon=True).start()
+            overview(pane, pdf, r, ch)
+        drawn = _screen(body)
+    finally:
+        os.close(r)
+        os.close(w)
+    t.check(seen == [b"NEW 3,1-2", b"FIRST"], f"written, then taken back: {seen}")
+    t.check("move> " in drawn and "u takes it back" in drawn, f"the overview drawn: {drawn[-300:]!r}")
+    small = [m for m in _PICTURE.findall(drawn) if int(m[1]) < 39]
+    t.check(bool(small) and all(int(m[4]) == 40 - 1 - (int(m[1]) + 1) * k for m in small[:1] for k in (0,)),
+            f"the small pages drawn from the move line, the last row: {small[:2]}")
+
+
+def t_cli_verbs(t: T) -> None:
+    """The verbs, the file first too: `pages x.pdf` and `x.pdf pages` the
+    overview, `reorder` with its words; after `--` a word is never a verb;
+    `pages` with two files refused."""
+    t.check(parse_cli(["pages", "x.pdf"]).command == "pages" and parse_cli(["x.pdf", "pages"]).words == ["x.pdf"], "pages")
+    c = parse_cli(["x.pdf", "reorder", "p2a3"])
+    t.check(c.command == "reorder" and c.words == ["x.pdf", "p2a3"], f"{c}")
+    c = parse_cli(["--", "pages"])
+    t.check(c.command == "view" and c.words == ["pages"], f"-- pages: {c}")
+    try:
+        parse_cli(["pages", "a.pdf", "b.pdf"])
+        t.check(False, "pages with two files refused")
+    except PdfError as e:
+        t.check(e.code == "042", e.code)
+
+
+def t_forget_stale(t: T) -> None:
+    """A file changed while one of its pages was being drawn: that drawing,
+    of the old version, is dropped when it ends -- never shown as the new
+    one's; what was drawn before goes at once."""
+    d = Drawings(_stub_mutool(t, {300: 0.6}))
+    pdf = t.dir / "f.pdf"
+    d.want(pdf, 1, 200)
+    deadline = time.time() + 10
+    while d.best(pdf, 1) is None and time.time() < deadline:
+        time.sleep(0.05)
+    d.want(pdf, 2, 300)                      # slow: under way when the file changes
+    time.sleep(0.1)
+    d.forget(pdf)
+    t.check(d.best(pdf, 1) is None, "what was drawn goes")
+    while d.busy and time.time() < deadline:
+        time.sleep(0.05)
+    t.check(d.best(pdf, 2) is None, "the drawing under way, of the old version, dropped")
+
+
+def t_rename(t: T) -> None:
+    """rename: a bare name stays in the file's folder and gets its
+    extension when it has none; a path goes where it says; a file there, or
+    a folder that is not, is an ERROR and nothing moves; `rename FILE NEW`
+    and `FILE rename NEW` both, one line."""
+    sub = t.dir / "sub"
+    sub.mkdir()
+    pdf = sub / "a.pdf"
+    pdf.write_bytes(b"A")
+    t.check(new_name(pdf, "b") == sub / "b.pdf" and new_name(pdf, "c.pdf") == sub / "c.pdf"
+            and new_name(pdf, f"{t.dir}/d") == t.dir / "d.pdf", f"{new_name(pdf, 'b')}")
+    (sub / "taken.pdf").write_bytes(b"T")
+    for new, code in (("taken", "080"), (f"{t.dir}/none/x.pdf", "081")):
+        try:
+            rename_pdf(pdf, new)
+            t.check(False, f"{new} refused")
+        except PdfError as e:
+            t.check(e.code == code and pdf.read_bytes() == b"A" and (sub / "taken.pdf").read_bytes() == b"T", f"{new}: {e.code}")
+    home = os.environ.get("HOME", "")
+    os.environ["HOME"] = str(t.dir)
+    try:
+        rc, out, _ = t.run(["rename", str(pdf), "b"])
+        rc2, out2, _ = t.run([str(sub / "b.pdf"), "rename", "c"])
+    finally:
+        os.environ["HOME"] = home
+    t.check(rc == 0 and out == f"{pdf} -> {sub / 'b.pdf'}\n" and rc2 == 0 and (sub / "c.pdf").read_bytes() == b"A",
+            f"{out!r} {out2!r}")
+
+
+def t_trash_cli(t: T) -> None:
+    """trash: each file into the Trash, a line each; one that is not there
+    an ERROR line, the others still go, rc 2."""
+    s = _stub_qpdf(t)
+    conf = t.dir / "c.conf"
+    conf.write_text(f'TRASH="{s.trash}"\n', encoding="utf-8")
+    a = t.dir / "a.pdf"
+    a.write_bytes(b"A")
+    home = os.environ.get("HOME", "")
+    os.environ["HOME"] = str(t.dir)
+    try:
+        rc, out, errs = t.run(["--config", str(conf), "trash", str(t.dir / "none.pdf"), str(a)])
+    finally:
+        os.environ["HOME"] = home
+    t.check(rc == 2 and out == f"{a} -> the Trash\n" and "ERROR 020" in errs and not a.exists()
+            and (t.dir / "Trashed" / "a.pdf").is_file(), f"rc {rc} {out!r} {errs!r}")
+
+
+def t_print(t: T) -> None:
+    """print: Preview's print dialog through osascript, the file and
+    PRINT_TIMEOUT its arguments; printed and cancelled each a line, another
+    failure an ERROR with its number."""
+    stub = t.dir / "osascript"
+    stub.write_text(f"""#!/bin/sh
+printf '%s\\n' "$*" >> {str(t.dir / 'osa.calls')!r}
+cat > {str(t.dir / 'osa.script')!r}
+cat {str(t.dir / 'osa.answer')!r}
+""", encoding="utf-8")
+    stub.chmod(0o755)
+    pdf = t.dir / "p.pdf"
+    pdf.write_bytes(b"%PDF")
+    old, SEAMS.osascript = SEAMS.osascript, str(stub)
+    s = dataclasses.replace(DEFAULTS, print_timeout=7)
+    try:
+        got: list[str] = []
+        for answer in ("OK", "ERR\x1f-128\x1fUser canceled."):
+            (t.dir / "osa.answer").write_text(answer, encoding="utf-8")
+            got.append(print_pdf(s, pdf))
+        (t.dir / "osa.answer").write_text("ERR\x1f-1708\x1fno", encoding="utf-8")
+        try:
+            print_pdf(s, pdf)
+            got.append("not refused")
+        except PdfError as e:
+            got.append(e.code + " " + e.text)
+    finally:
+        SEAMS.osascript = old
+    script = (t.dir / "osa.script").read_text(encoding="utf-8")
+    calls = (t.dir / "osa.calls").read_text(encoding="utf-8").splitlines()
+    t.check(got[:2] == [f"{pdf}: printed", f"{pdf}: print cancelled"] and got[2].startswith("084") and "-1708" in got[2],
+            f"{got}")
+    t.check("print f with print dialog" in script and calls[0] == f"- {pdf.resolve()} 7", f"{calls[0]!r}")
+
+
+def t_changes_rename(t: T) -> None:
+    """The viewer's changes, a rename among them: u takes them back newest
+    first -- the rename, then the rewrite under the old name; a rename back
+    onto a name taken meanwhile is refused and stays to take back."""
+    s = _stub_qpdf(t, pages=3)
+    a, b = t.dir / "a.pdf", t.dir / "b.pdf"
+    a.write_bytes(b"FIRST")
+    ch = Changes(s)
+    ch.keep(a, write_pages(s, a, [3, 1, 2]))
+    ch.renamed(a, rename_pdf(a, "b"))
+    a.write_bytes(b"SOMEONE")                          # the old name taken meanwhile
+    try:
+        ch.undo()
+        t.check(False, "the rename back refused")
+    except PdfError as e:
+        t.check(e.code == "085" and b.read_bytes() == b"NEW 3,1-2" and len(ch.kept) == 2, f"{e.code} {len(ch.kept)}")
+    a.unlink()
+    t.check(ch.undo() == a and a.read_bytes() == b"NEW 3,1-2" and not b.exists(), "the rename taken back")
+    t.check(ch.undo() == a and a.read_bytes() == b"FIRST" and ch.undo() is None, "then the rewrite")
+
+
+def t_edit_line(t: T) -> None:
+    """The rename line: Tab completes as far as the choices agree, a second
+    Tab lists them all, Enter takes the line; Esc gives None -- and no
+    warning of Python's lands on the screen (os.path.commonprefix's, 3.15)."""
+    import warnings
+    r, w = os.pipe()
+    drawn: list[str] = []
+    try:
+        with warnings.catch_warnings(record=True) as warned:
+            warnings.simplefilter("always")
+            os.write(w, b"ab\t\t\r")
+            got = edit_line(r, drawn.append, "rename to: ", "", lambda _x: ["abc1.pdf", "abc2.pdf", "xyz.pdf"])
+            os.write(w, b"x\x1b")
+            gone = edit_line(r, drawn.append, "rename to: ", "y", lambda _x: [])
+    finally:
+        os.close(r)
+        os.close(w)
+    t.check(got == "abc" and "abc1.pdf  abc2.pdf" in drawn and gone is None, f"{got!r} {drawn}")
+    t.check(not warned, f"no warning: {[str(x.message) for x in warned]}")
+    cases = {("abc1", "abc2"): "abc", ("a", "b"): "", ("abc",): "abc", ("abc", "ab"): "ab", (): "", ("", "a"): ""}
+    for words, want in cases.items():
+        t.check(common_start(words) == want, f"common_start{words}: {common_start(words)!r}, not {want!r}")
+
+
+TESTS: Final = (t_ctrl_c_while_starting, t_no_my_term, t_column_beside_page, t_pnm_and_box, t_png_valid, t_draw_in_memory, t_page_keys,
+                t_picture_box_shape, t_column_kept, t_scroll_redraws, t_wait_draws_sharp, t_blurry_first_adaptive, t_embed_api, t_pane_why, t_config, t_cli, t_complete, t_moves, t_reorder_cli,
+                t_changes_undo, t_leftovers, t_grid, t_overview_moves, t_cli_verbs, t_forget_stale,
+                t_rename, t_trash_cli, t_print, t_changes_rename, t_edit_line)
+
+
+def run_tests(name_filter: str) -> int:
+    """The tests whose name holds NAME_FILTER, in TAP: the plan first, then a line per test as it ends."""
+    import tempfile
+    defined = {n for n in globals() if re.fullmatch(r"t_[a-z0-9_]+", n)}
+    listed = {f.__name__ for f in TESTS}
+    if defined != listed:
+        print(f"Bail out! test functions and TESTS differ: {sorted(defined ^ listed)}")
+        return 1
+    chosen = [f for f in TESTS if name_filter in f.__name__]
+    print(f"1..{len(chosen)}", flush=True)
+    bad, home = 0, os.getcwd()
+    os.environ.pop("MY_PDF_CONFIG", None)
+    for k, test in enumerate(chosen, 1):
+        with tempfile.TemporaryDirectory(prefix="my-pdf-tests.") as d:
+            t = T(Path(d).resolve())
+            try:
+                test(t)
+            except Exception as e:   # a test that crashes fails, and the next one runs  # noqa: BLE001
+                import traceback
+                t.bad.append(f"crashed: {type(e).__name__}: {e}")
+                t.bad.extend(traceback.format_exc().splitlines())
+            finally:
+                os.chdir(home)
+                OUT.__init__()
+        print(f"{'not ok' if t.bad else 'ok'} {k} - {test.__name__}", flush=True)
+        for b in t.bad:
+            print(f"#   {b}")
+        bad += bool(t.bad)
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2b3445"/>
+      <stop offset="1" stop-color="#121722"/>
+    </linearGradient>
+    <linearGradient id="sheet" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e9edf2"/>
+    </linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="18"/>
+      <feOffset dy="14" result="blur"/>
+      <feComponentTransfer><feFuncA type="linear" slope="0.45"/></feComponentTransfer>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <!-- the macOS rounded square -->
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <!-- the page, its top right corner folded -->
+  <g filter="url(#shadow)">
+    <path d="M318 178 H636 L726 268 V786 Q726 806 706 806 H318 Q298 806 298 786 V198 Q298 178 318 178 Z" fill="url(#sheet)"/>
+    <path d="M636 178 V248 Q636 268 656 268 H726 Z" fill="#c9d1db"/>
+  </g>
+  <!-- lines of text on the page -->
+  <g fill="#b7c0cc">
+    <rect x="348" y="300" width="250" height="22" rx="11"/>
+    <rect x="348" y="350" width="328" height="22" rx="11"/>
+    <rect x="348" y="400" width="300" height="22" rx="11"/>
+    <rect x="348" y="450" width="328" height="22" rx="11"/>
+    <rect x="348" y="500" width="210" height="22" rx="11"/>
+  </g>
+  <!-- the PDF band -->
+  <rect x="348" y="560" width="200" height="86" rx="18" fill="#e5322d"/>
+  <text x="448" y="620" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="58" font-weight="800"
+        fill="#ffffff" text-anchor="middle" letter-spacing="3">PDF</text>
+  <!-- the terminal: a prompt badge over the page's lower right -->
+  <g filter="url(#shadow)">
+    <rect x="560" y="640" width="250" height="170" rx="34" fill="#0d1117" stroke="#3b4658" stroke-width="6"/>
+  </g>
+  <text x="598" y="756" font-family="Menlo, Monaco, Courier New, monospace" font-size="96" font-weight="700"
+        fill="#3ddc84">&gt;_</text>
+</svg>
