@@ -1958,16 +1958,30 @@ VIEW_END: Final = "[u]ndo [q]uit > "
 OVERVIEW_KEYS: Final = "a move -- p9a5, p8b3, p9-11a5 -- then Enter; [PgDn/PgUp] more pages, [u]ndo, Enter or Esc back"
 
 
+CONTROL_STRINGS: Final = "_P]^X"        # after ESC: APC, DCS, OSC, PM, SOS -- what a terminal says itself, up to ESC \
+
+
 def read_key(fd: int) -> str:
-    """One key -- an escape sequence whole (an arrow, PageDown) -- from the terminal FD, in cbreak mode already."""
+    """One key -- an escape sequence whole (an arrow, PageDown) -- from the
+    terminal FD, in cbreak mode already; "q" at the input's end. "" for
+    what the terminal says itself, a control string, read to its end and
+    dropped: iTerm2 answers a picture with ESC _Gi=0;OK ESC \\, and read as
+    keys its = and 0 zoom -- each a new picture, and a new answer."""
     import select
     k = os.read(fd, 1).decode("utf-8", "replace")
-    if k == "\x1b":
-        while select.select([fd], [], [], 0.05)[0]:
-            k += os.read(fd, 1).decode("utf-8", "replace")
-            if k[1:2] not in ("[", "O") or (len(k) > 2 and "@" <= k[-1] <= "~"):
-                break
-    return k or "q"
+    if k != "\x1b":
+        return k or "q"
+    while select.select([fd], [], [], 0.05)[0]:
+        more = os.read(fd, 1).decode("utf-8", "replace")
+        k += more
+        if not more:
+            break
+        if k[1] in CONTROL_STRINGS:
+            if k.endswith("\x1b\\") or (k[1] == "]" and more == "\a"):
+                return ""
+        elif k[1] not in "[O" or (len(k) > 2 and "@" <= more <= "~"):
+            break
+    return k
 
 
 @dataclass(frozen=True)
@@ -2029,16 +2043,14 @@ def overview(pane: Pane, pdf: Path, fd: int, changes: Changes) -> None:
         aspect = g.w * pane.cell[1] / (g.h * pane.cell[0])
         for y, x, px in thumbs:                           # over the text: the cursor is on the move line, the last row
             SEAMS.picture(pane.term, png(frame(px, aspect).part), g.w, g.h, rows - y, x)
-        while True:
+        k, drawn = "", False
+        while not k and not drawn:
             ready = select.select([fd, pane.drawings.wake_r], [], [], 0.5)[0]
             pane.drawings.drain()
-            if fd in ready:
-                break
-            if pane.drawings.wake_r in ready:
-                break                                     # a page drawn: the overview again
-        if fd not in ready:
+            drawn = pane.drawings.wake_r in ready         # a page drawn: the overview again
+            k = read_key(fd) if fd in ready else ""       # "": no key, and nothing to draw again for
+        if not k:
             continue
-        k = read_key(fd)
         if k in ("\r", "\n"):
             if not line.strip():
                 return
@@ -2120,6 +2132,8 @@ def edit_line(fd: int, put: Callable[[str], None], prompt: str, value: str,
     put(prompt + line)
     while True:
         k = read_key(fd)
+        if not k:
+            continue
         twice, tabbed = tabbed and k == "\t", k == "\t"
         if k in ("\r", "\n"):
             return line
@@ -2204,6 +2218,8 @@ def view(s: Settings, pdf: Path, start_overview: bool = False) -> int:
             if fd not in ready:
                 continue
             k = read_key(fd)
+            if not k:
+                continue
             if k in ("q", "\x04"):
                 return 0
             did = pane.undo() if k == "u" else pane.do(k, fd, put)
@@ -2952,6 +2968,126 @@ def t_wait_draws_sharp(t: T) -> None:
         os.close(r)
         os.close(w)
     t.check(len(seen) == 2 and seen[0] == BLURRY and seen[1] > BLURRY, f"blurry first, sharp before the key: {seen}")
+
+
+_ASKED: Final = re.compile(rb"\x1b\[>q|\x1b\[c|\x1b_G[^\x1b]*\x1b\\")     # what the viewer asks a terminal, and a picture's every escape
+PICTURE_ANSWER: Final = b"\x1b_Gi=0;OK\x1b\\"                              # iTerm2's answer to a picture, as the screenshots show it
+
+
+@dataclass(frozen=True)
+class Replayed:
+    """A viewer run on a terminal that answers each picture (_on_iterm2)."""
+
+    rc: int | None          # None: still running 3 s after the keys, and killed
+    wrote: str              # everything it wrote to the terminal
+    before: int             # the pictures drawn before the keys were typed
+    pictures: int           # the pictures drawn in all
+
+
+def _on_iterm2(t: T, keys: bytes, quiet: float) -> Replayed:
+    """`my-pdf <FILE>` run on a pseudo-terminal -- its controlling one, 160 x
+    40 cells of 10 x 20 pixels -- that answers as iTerm2 did on 2026-11-24:
+    XTVERSION, DA1, and each picture with PICTURE_ANSWER. KEYS are typed once
+    no picture came for QUIET seconds, or 8 s after the first one."""
+    import fcntl
+    import pty
+    import select
+    import struct
+    import termios
+    s = _stub_mutool(t)
+    conf, pdf = t.dir / "m.conf", t.dir / "bill.pdf"
+    conf.write_text(f'MUTOOL="{s.mutool}"\nQPDF="{s.qpdf}"\n', encoding="utf-8")
+    pdf.write_bytes(b"%PDF")
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 160, 1600, 800))
+    env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "MY_PDF_CONFIG")} | {"HOME": str(t.dir)}
+    proc = subprocess.Popen([sys.executable, "-I", "-S", os.path.realpath(__file__), "--config", str(conf), str(pdf)],
+                            stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True,
+                            preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
+    os.close(slave)
+    os.set_blocking(master, False)                        # a viewer that reads no more must not hold the test
+
+    def say(data: bytes) -> None:
+        try:
+            os.write(master, data)
+        except BlockingIOError:                           # its input full: dropped, as a terminal would
+            pass
+    wrote = bytearray()
+    done = pictures = before = 0
+    first = last = typed = 0.0
+    start = time.monotonic()
+    try:
+        while True:
+            now = time.monotonic()
+            if now - start > 25 or (typed and now - typed > 3):
+                break
+            if select.select([master], [], [], 0.05)[0]:
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError:                           # the viewer gone, its side closed
+                    break
+                if not chunk:
+                    break
+                wrote += chunk
+                for m in _ASKED.finditer(wrote, done):
+                    done, asked = m.end(), m.group(0)
+                    if asked == b"\x1b[>q":
+                        say(b"\x1bP>|iTerm2 3.7.7\x1b\\")
+                    elif asked == b"\x1b[c":
+                        say(b"\x1b[?62;4c")
+                    elif asked.split(b";", 1)[0].endswith(b"m=0"):        # a picture's last escape
+                        pictures, last, first = pictures + 1, now, first or now
+                        say(PICTURE_ANSWER)
+            elif not first and proc.poll() is not None:
+                break                                     # ended before any picture
+            if first and not typed and (now - last >= quiet or now - first >= 8):
+                before, typed = pictures, now
+                say(keys)
+        rc = proc.poll()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        os.close(master)
+    return Replayed(rc, wrote.decode("utf-8", "replace"), before, pictures)
+
+
+def t_picture_answer_dropped(t: T) -> None:
+    """The real case (macado, 2026-11-24, iTerm2, a scanned bill's page 1):
+    the terminal answers each picture with ESC _Gi=0;OK ESC \\. Read as keys,
+    its = zoomed in and its 0 fitted again -- each a new picture and a new
+    answer, the screen alternating without end -- the rest beeped, and q
+    waited behind them. The answer is no key: no beep, the page not drawn
+    again while nothing changes, nothing of the answer on the screen, q ends
+    the run at its first press and Ctrl-C too, the screen given back."""
+    got = _on_iterm2(t, b"q", 1.0)
+    t.check(got.rc == 0, f"q at its first press: rc {got.rc} {got.wrote[-300:]!r}")
+    t.check(1 <= got.before <= 2 and got.pictures == got.before,
+            f"the page drawn blurry, then sharp, then no more: {got.before} pictures before q, {got.pictures} in all")
+    t.check("\a" not in got.wrote, f"no beep: {got.wrote.count(chr(7))}")
+    t.check("Gi=0;OK" not in got.wrote, "nothing of the answer on the screen")
+    t.check(got.wrote.rstrip().endswith("\x1b[?1049l"), f"the screen given back: {got.wrote[-40:]!r}")
+    got = _on_iterm2(t, b"\x03", 0.3)
+    end = got.wrote.rpartition("\x1b[?1049l")[2].strip()
+    t.check(got.rc == 130 and end == f"my-pdf: interrupted (Ctrl-C) while viewing {t.dir / 'bill.pdf'} -- nothing was changed",
+            f"Ctrl-C at its first press: rc {got.rc} {end!r}")
+    t.check("\a" not in got.wrote and "Gi=0;OK" not in got.wrote, "Ctrl-C: no beep, nothing of the answer")
+
+
+def t_picture_answer_read_key(t: T) -> None:
+    """read_key: a key, an escape sequence whole, "q" at the input's end --
+    and "" for what the terminal says itself (a control string: APC, DCS,
+    an OSC ended by BEL), the key typed behind it the next one."""
+    r, w = os.pipe()
+    try:
+        os.write(w, b"a\x1b[A\x1b[5~\x1bOP" + PICTURE_ANSWER + b"q\x1bP>|iTerm2 3.7.7\x1b\\\x1b]11;rgb:0/0/0\x07=\x1b")
+    finally:
+        os.close(w)                                       # all of it written and the end reached: no read can wait
+    try:
+        got = [read_key(r) for _ in range(11)]
+    finally:
+        os.close(r)
+    t.check(got == ["a", "\x1b[A", "\x1b[5~", "\x1bOP", "", "q", "", "", "=", "\x1b", "q"], repr(got))
 
 
 def t_blurry_first_adaptive(t: T) -> None:
@@ -3839,7 +3975,8 @@ def t_default(t: T) -> None:
 
 
 TESTS: Final = (t_ctrl_c_while_starting, t_no_my_term, t_column_beside_page, t_pnm_and_box, t_png_valid, t_draw_in_memory, t_page_keys,
-                t_picture_box_shape, t_column_kept, t_scroll_redraws, t_wait_draws_sharp, t_blurry_first_adaptive, t_embed_api, t_pane_why, t_config, t_cli, t_complete, t_moves, t_reorder_cli,
+                t_picture_box_shape, t_column_kept, t_scroll_redraws, t_wait_draws_sharp,
+                t_picture_answer_dropped, t_picture_answer_read_key, t_blurry_first_adaptive, t_embed_api, t_pane_why, t_config, t_cli, t_complete, t_moves, t_reorder_cli,
                 t_changes_undo, t_leftovers, t_grid, t_overview_moves, t_cli_verbs, t_forget_stale,
                 t_rename, t_trash_cli, t_print, t_changes_rename, t_edit_line,
                 t_split, t_split_cli, t_join_cli, t_embed_spec, t_pane_do, t_install, t_install_programs, t_app_real, t_default)
