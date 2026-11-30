@@ -70,8 +70,11 @@ working, as early as possible. Standalone, and as a module other tools embed
   never a file, never decoded twice. While a page is shown, the next and the
   previous one are drawn behind it. When the sharp drawing takes longer than a
   quick blurry one (a busy Mac), the blurry one shows first and the sharp one
-  is drawn over it; on a quiet Mac only the sharp one is shown. `-V` says how
-  long the first picture took.
+  is drawn over it; on a quiet Mac only the sharp one is shown. The first page's
+  mutool starts before the rest of my-pdf loads, so the two run side by side.
+  `-V` says how long the first picture took; `-D` prints the first screen's
+  timing in ms (mutool started, drawing done, loaded, terminal found, first
+  screen) and whether the early drawing was used.
 - **As a module (API 3).** Another tool loads this file (the installed `my-pdf`)
   and embeds its `Pane`: `Pane.of(settings)` gives the pane and `""` -- or None
   and why, for the host to say in one line, the value that decided beside it,

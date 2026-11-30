@@ -24,6 +24,12 @@ from __future__ import annotations
 
 import os
 import signal
+import sys
+import time
+from typing import Final
+
+T0: Final = time.monotonic()      # this file began to run (its compile before it): what -D's timing counts from
+TIMES: dict[str, float] = {}      # when each step of the first screen happened (timing_line)
 
 
 def _interrupted_while_starting(_signum: int, _frame: object) -> None:
@@ -36,16 +42,146 @@ def _interrupted_while_starting(_signum: int, _frame: object) -> None:
 if __name__ == "__main__":                        # as a module, the host's own handler stays
     signal.signal(signal.SIGINT, _interrupted_while_starting)
 
+
+# --- 0. the first page, started before the rest of this file loads ------------
+# SPEED: what follows needs only os, sys and time, so mutool draws the first
+# page while the imports, my_term and the terminal's answers take their time.
+
+BLURRY: Final = 400              # the quick first picture's height in pixels, shown only while the sharp one is not ready
+MUTOOL_DEFAULT: Final = "/opt/homebrew/bin/mutool"
+
+
+def mutool_draw(mutool: str, pdf: str, page: int, height: int) -> list[str]:
+    """MUTOOL's command drawing PDF's PAGE (1-based) HEIGHT pixels high, as PNM on stdout."""
+    return [mutool, "draw", "-q", "-F", "pnm", "-h", str(height), "-o", "-", pdf, str(page)]
+
+
+def _screen_size() -> tuple[int, int, int, int]:
+    """The terminal's columns, rows, and its width and height in pixels -- 0
+    where it gives none (tmux passes them on)."""
+    import fcntl
+    import struct
+    import termios
+    rows, cols, xp, yp = struct.unpack("HHHH", fcntl.ioctl(sys.stderr.fileno(), termios.TIOCGWINSZ, b"\0" * 8))
+    return int(cols), int(rows), int(xp), int(yp)
+
+
+def cell_size(cols: int, rows: int, xp: int, yp: int) -> tuple[float, float]:
+    """A cell's height and width: from the pixels the terminal gives (ssh passes them on), else 2:1."""
+    return (yp / rows, xp / cols) if xp and yp and cols and rows else (2.0, 1.0)
+
+
+def page_rows(rows: int) -> int:
+    """The rows a page takes on a screen of ROWS: all but its last."""
+    return rows - 1
+
+
+def sharp_height(rows: int, cell_h: float, z: float = 1.0) -> int:
+    """The height to draw a page ROWS cells of CELL_H pixels high at zoom Z:
+    the screen's pixels for it (twice the cells', Retina's) times the zoom -- at most 6000."""
+    return min(6000, max(BLURRY + 1, round(rows * cell_h * 2 * z)))
+
+
+class Started:
+    """A drawing of page 1 that start_first began: draw() takes it over when
+    it asks for the same file, mutool and height, and reads it to its end."""
+
+    def __init__(self, mutool: str, pdf: str, height: int, pid: int, out: int, errs: int) -> None:
+        self.mutool, self.pdf, self.height = mutool, pdf, height
+        self.pid, self.out, self.errs = pid, out, errs
+
+    def result(self, timeout: float) -> tuple[int, bytes, bytes] | None:
+        """mutool's exit status, stdout and stderr, read to their end; None
+        when it ran past TIMEOUT seconds -- then it is killed."""
+        import select
+        got: dict[int, bytearray] = {self.out: bytearray(), self.errs: bytearray()}
+        reading = [self.out, self.errs]
+        until = time.monotonic() + timeout
+        while reading:
+            ready = select.select(reading, [], [], max(0.0, until - time.monotonic()))[0]
+            if not ready:
+                self.discard()
+                return None
+            for fd in ready:
+                chunk = os.read(fd, 1 << 20)
+                if chunk:
+                    got[fd] += chunk
+                else:
+                    os.close(fd)
+                    reading.remove(fd)
+        _, status = os.waitpid(self.pid, 0)
+        return os.waitstatus_to_exitcode(status), bytes(got[self.out]), bytes(got[self.errs])
+
+    def discard(self) -> None:
+        """Not wanted after all: mutool ended, its pipes closed."""
+        try:
+            os.kill(self.pid, signal.SIGKILL)
+            os.waitpid(self.pid, 0)
+        except (ProcessLookupError, ChildProcessError):
+            pass                         # already ended and reaped
+        for fd in (self.out, self.errs):
+            try:
+                os.close(fd)
+            except OSError:
+                pass                     # read to its end already
+
+
+def start_first(argv: list[str]) -> Started | None:
+    """`my-pdf [-Q|-V|-D] <FILE>` with stdin, stdout and stderr the terminal:
+    FILE's page 1 drawn at once by MUTOOL_DEFAULT, at the height the viewer
+    will ask for it at this window's size. None for any other run, or when
+    mutool cannot be started (draw() then says why)."""
+    words = [a for a in argv if a not in ("-Q", "--quiet", "-V", "--verbose", "-D", "--debug")]
+    if len(words) != 1 or words[0].startswith("-") or not os.path.isfile(words[0]) \
+            or not all(os.isatty(fd) for fd in (0, 1, 2)):
+        return None
+    cols, rows, xp, yp = _screen_size()
+    return spawn_first(MUTOOL_DEFAULT, words[0], sharp_height(page_rows(rows), cell_size(cols, rows, xp, yp)[0]))
+
+
+def spawn_first(mutool: str, pdf: str, height: int) -> Started | None:
+    """MUTOOL drawing PDF's page 1 HEIGHT pixels high, into pipes read later
+    (Started.result); None when it cannot be started."""
+    out_r, out_w = os.pipe()
+    err_r, err_w = os.pipe()
+    try:
+        pid = os.posix_spawn(mutool, mutool_draw(mutool, pdf, 1, height), os.environ,
+                             file_actions=[(os.POSIX_SPAWN_DUP2, out_w, 1), (os.POSIX_SPAWN_DUP2, err_w, 2)])
+    except OSError:
+        os.close(out_r)
+        os.close(err_r)
+        return None
+    finally:
+        os.close(out_w)
+        os.close(err_w)
+    TIMES["early"] = time.monotonic()
+    return Started(mutool, pdf, height, pid, out_r, err_r)
+
+
+def timing_line() -> str:
+    """-D's line: when each step of the first screen happened, in ms since this file began to run."""
+    def ms(k: str) -> str:
+        return f"{(TIMES[k] - T0) * 1000:.0f}" if k in TIMES else "-"
+    if "early" in TIMES:
+        mutool = f"{ms('early')} (started early, {'taken over' if 'taken' in TIMES else 'unused: drawn again'})"
+    else:
+        mutool = ms("mutool")
+    return (f" ~~~ timing in ms since my-pdf began: mutool {mutool}, a first drawing done {ms('drawn')}, "
+            f"loaded {ms('loaded')}, terminal found {ms('terminal')}, first screen {ms('screen')}")
+
+
+_first: Started | None = None    # start_first's drawing, until draw() takes it over or main() ends it
+if __name__ == "__main__":
+    _first = start_first(sys.argv[1:])
+
 import dataclasses
 import io
 import re
 import subprocess
-import sys
 import threading
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Final, Mapping, NoReturn, Protocol, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, NoReturn, Protocol, Sequence
 
 if TYPE_CHECKING:
     from my_term import Terminal
@@ -79,6 +215,10 @@ class Out:
         self.quiet = False
         self.vrb = False
         self.dbg_on = False
+
+    def debug(self, text: str) -> None:
+        if self.dbg_on:
+            print(text, file=sys.stderr, flush=True)
 
     def note(self, text: str) -> None:
         if not self.quiet:
@@ -145,7 +285,7 @@ class Settings:
 
 
 DEFAULTS: Final = Settings(zoom_step=1.25, zoom_max=8.0, pan_step=0.4, text_min=60,
-                           mutool="/opt/homebrew/bin/mutool", qpdf="/opt/homebrew/bin/qpdf", trash="trash")
+                           mutool=MUTOOL_DEFAULT, qpdf="/opt/homebrew/bin/qpdf", trash="trash")
 
 
 def _pairs(text: str, where: str) -> dict[str, str]:
@@ -298,16 +438,6 @@ def picture(term: Terminal | None, data: bytes, cols: int, rows: int, up: int, c
     sys.stdout.flush()
     sys.stderr.flush()
     return my_term.show(term, data, cols, rows, up, col, fd_in=0, fd_out=2)
-
-
-def _screen_size() -> tuple[int, int, int, int]:
-    """The terminal's columns, rows, and its width and height in pixels -- 0
-    where it gives none (tmux passes them on)."""
-    import fcntl
-    import struct
-    import termios
-    rows, cols, xp, yp = struct.unpack("HHHH", fcntl.ioctl(sys.stderr.fileno(), termios.TIOCGWINSZ, b"\0" * 8))
-    return int(cols), int(rows), int(xp), int(yp)
 
 
 def _not_terminal(fd: int) -> str:
@@ -682,18 +812,31 @@ def png(px: Pixels) -> bytes:
 
 def draw(s: Settings, pdf: Path, page: int, height: int) -> Pixels:
     """PDF's PAGE (1-based) drawn HEIGHT pixels high, into memory -- mutool,
-    no file written. One that cannot be drawn is an ERROR saying mutool's
-    words."""
-    try:
-        r = subprocess.run([s.mutool, "draw", "-q", "-F", "pnm", "-h", str(height), "-o", "-", str(pdf), str(page)],
-                           capture_output=True, timeout=120)
-    except OSError as e:
-        err("012", f"{s.mutool}: {e.strerror or e} -- MuPDF's mutool draws the pages (brew mupdf-tools)")
-    except subprocess.TimeoutExpired:
+    no file written; the drawing start_first began, when it is this one. One
+    that cannot be drawn is an ERROR saying mutool's words."""
+    global _first
+    early = _first
+    if early is not None and (early.mutool, Path(early.pdf), 1, early.height) == (s.mutool, pdf, page, height):
+        _first = None
+        TIMES["taken"] = time.monotonic()
+        got = early.result(120)
+    else:
+        TIMES.setdefault("mutool", time.monotonic())
+        try:
+            r = subprocess.run(mutool_draw(s.mutool, str(pdf), page, height), capture_output=True, timeout=120)
+        except OSError as e:
+            err("012", f"{s.mutool}: {e.strerror or e} -- MuPDF's mutool draws the pages (brew mupdf-tools)")
+        except subprocess.TimeoutExpired:
+            got = None
+        else:
+            got = r.returncode, r.stdout, r.stderr
+    if got is None:
         err("013", f"{pdf}: page {page} not drawn within 120 s")
-    if r.returncode or not r.stdout:
-        err("014", f"{pdf}: page {page}: {r.stderr.decode('utf-8', 'replace').strip() or f'mutool rc {r.returncode}'}")
-    return parse_pnm(r.stdout)
+    rc, out, errs = got
+    TIMES.setdefault("drawn", time.monotonic())
+    if rc or not out:
+        err("014", f"{pdf}: page {page}: {errs.decode('utf-8', 'replace').strip() or f'mutool rc {rc}'}")
+    return parse_pnm(out)
 
 
 def page_count(s: Settings, pdf: Path) -> int:
@@ -1394,7 +1537,6 @@ def cmd_default(on: bool) -> int:
     return 0
 
 
-BLURRY: Final = 400              # the quick first picture's height in pixels, shown only while the sharp one is not ready
 Key = tuple[Path, int, int]      # a drawing: (file, page, height)
 
 
@@ -1624,6 +1766,7 @@ class Pane:
             if what:
                 return None, f"{name} is {what}, not the terminal"
         term = SEAMS.terminal()
+        TIMES.setdefault("terminal", time.monotonic())
         if not term.draws():
             return None, no_pictures(term)
         cols, rows, _, _ = SEAMS.screen_size()
@@ -1651,9 +1794,7 @@ class Pane:
             return
         self.started = True
         self.put("\x1b[?1049h")
-        cols, rows, xp, yp = SEAMS.screen_size()
-        if xp and yp and cols and rows:
-            self.cell = (yp / rows, xp / cols)
+        self.cell = cell_size(*SEAMS.screen_size())
 
     def end(self) -> list[str]:
         """The screen as it was before start(); the old versions the
@@ -1807,7 +1948,7 @@ class Pane:
     def sharp(self) -> int:
         """The height to draw the page at for the zoom now: the screen's
         pixels for it (twice the cells', Retina's) times the zoom -- at most 6000."""
-        return min(6000, max(BLURRY + 1, round(self.size[1] * self.cell[0] * 2 * self.z)))
+        return sharp_height(self.size[1], self.cell[0], self.z)
 
     def show(self, pdf: Path, page: int = 1) -> None:
         """PDF's PAGE begins: the screen cleared, the page drawn on its left
@@ -1873,7 +2014,7 @@ class Pane:
         if px is not None:
             l, t, r, b = content_box(px)
             shape = (r - l) * px.width / max(1.0, (b - t) * px.height)
-        h = rows - 1
+        h = page_rows(rows)
         return max(10, min(round(h * ch * shape / cw), most)), h
 
     def draw(self) -> None:
@@ -2208,6 +2349,7 @@ def view(s: Settings, pdf: Path, start_overview: bool = False) -> int:
                 note_row[0] = pane.at.row + 2
                 col.write(f"\x1b7\x1b[{note_row[0]};{pane.at.x0}H\x1b[K{note}\x1b8")
                 sys.stderr.flush()
+                TIMES.setdefault("screen", time.monotonic())
             ready = select.select([fd, pane.drawings.wake_r], [], [], 0.5)[0]
             if resized[0]:
                 resized[0] = False
@@ -2238,6 +2380,7 @@ def view(s: Settings, pdf: Path, start_overview: bool = False) -> int:
         said = pane.end() + said
         for x in said:
             print(x, file=sys.stderr, flush=True)
+        OUT.debug(timing_line())
 
 
 HELP: Final = f"""\
@@ -2286,7 +2429,7 @@ VIEWER KEYS  PageDown PageUp  the next / previous page (Fn+Down, Fn+Up)
   tmux (iTerm2's) it needs `set -g allow-passthrough on`. Another terminal:
   Quick Look. Which terminal draws: my-term's my_term.py, beside this file.
 
-OPTIONS  -Q quiet  -V verbose (the first picture's time)  -D debug
+OPTIONS  -Q quiet  -V verbose (the first picture's time)  -D debug (the first screen's timing)
          --config <FILE>  -h help
 ADMIN    --create-config [<FILE>]  --version  --run-tests [<FILTER>]
          --install [go]   mutool and qpdf (brew install mupdf-tools qpdf), then
@@ -2587,6 +2730,9 @@ def main(argv: Sequence[str]) -> int:
             where = Path("(not written)")
         OUT.error(f"ERROR 050 [70]: unexpected {type(e).__name__} while {_phase} -- the trace: {where}")
         return 70
+    finally:
+        if _first is not None:            # started for a run that never drew it (Quick Look, another verb)
+            _first.discard()
 
 
 # --- 7. --run-tests ---------------------------------------------------------------
@@ -2984,24 +3130,29 @@ class Replayed:
     pictures: int           # the pictures drawn in all
 
 
-def _on_iterm2(t: T, keys: bytes, quiet: float) -> Replayed:
-    """`my-pdf <FILE>` run on a pseudo-terminal -- its controlling one, 160 x
+def _on_iterm2(t: T, keys: bytes, quiet: float, options: Sequence[str] = (), pdf: Path | None = None) -> Replayed:
+    """`my-pdf OPTIONS <FILE>` run on a pseudo-terminal -- its controlling one, 160 x
     40 cells of 10 x 20 pixels -- that answers as iTerm2 did on 2026-11-24:
     XTVERSION, DA1, and each picture with PICTURE_ANSWER. KEYS are typed once
-    no picture came for QUIET seconds, or 8 s after the first one."""
+    no picture came for QUIET seconds, or 8 s after the first one. FILE:
+    a stand-in drawn by the stand-in mutool (--config); PDF: that real one,
+    with the default config -- the real mutool."""
     import fcntl
     import pty
     import select
     import struct
     import termios
     s = _stub_mutool(t)
-    conf, pdf = t.dir / "m.conf", t.dir / "bill.pdf"
+    conf = t.dir / "m.conf"
     conf.write_text(f'MUTOOL="{s.mutool}"\nQPDF="{s.qpdf}"\n', encoding="utf-8")
-    pdf.write_bytes(b"%PDF")
+    if pdf is None:
+        pdf = t.dir / "bill.pdf"
+        pdf.write_bytes(b"%PDF")
+        options = (*options, "--config", str(conf))
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 160, 1600, 800))
     env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "MY_PDF_CONFIG")} | {"HOME": str(t.dir)}
-    proc = subprocess.Popen([sys.executable, "-I", "-S", os.path.realpath(__file__), "--config", str(conf), str(pdf)],
+    proc = subprocess.Popen([sys.executable, "-I", "-S", os.path.realpath(__file__), *options, str(pdf)],
                             stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True,
                             preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
     os.close(slave)
@@ -3072,6 +3223,66 @@ def t_picture_answer_dropped(t: T) -> None:
     t.check(got.rc == 130 and end == f"my-pdf: interrupted (Ctrl-C) while viewing {t.dir / 'bill.pdf'} -- nothing was changed",
             f"Ctrl-C at its first press: rc {got.rc} {end!r}")
     t.check("\a" not in got.wrote and "Gi=0;OK" not in got.wrote, "Ctrl-C: no beep, nothing of the answer")
+
+
+def _timing(wrote: str) -> dict[str, int]:
+    """-D's timing line read back: each step's ms by its name ("mutool", "loaded", ...)."""
+    line = next((x for x in wrote.splitlines() if "~~~ timing" in x), "")
+    return {m.group(1): int(m.group(2)) for m in re.finditer(r"(mutool|done|loaded|found|screen) (\d+)", line)}
+
+
+def t_first_early(t: T) -> None:
+    """The real case (TODO D, 2026-11-26: a first screen of 417 ms, 124 ms
+    of it mutool's): `my-pdf -D <FILE>` on iTerm2 starts mutool for page 1
+    before the bulk of the imports, and the viewer takes that drawing over
+    -- -D's timing line says so, mutool's start before `loaded`. With
+    another MUTOOL configured the early one is not used: the page is drawn
+    again by that one. No mutool at MUTOOL_DEFAULT: skipped."""
+    if not os.access(MUTOOL_DEFAULT, os.X_OK):
+        return
+    (t.dir / "page.txt").write_text("%%MediaBox 0 0 595 842\n0 0 1 rg 72 300 400 400 re f\n", encoding="utf-8")
+    pdf = t.dir / "real.pdf"
+    subprocess.run([MUTOOL_DEFAULT, "create", "-o", str(pdf), str(t.dir / "page.txt")], check=True, timeout=60)
+    got = _on_iterm2(t, b"q", 1.0, ("-D",), pdf)
+    line = next((x for x in got.wrote.splitlines() if "~~~ timing" in x), "")
+    ms = _timing(got.wrote)
+    t.check(got.rc == 0 and got.pictures >= 1 and "(started early, taken over)" in line
+            and ms.get("mutool", 10**6) < ms.get("loaded", -1) < ms.get("screen", -1),
+            f"rc {got.rc}, {got.pictures} pictures: {line!r}")
+    got = _on_iterm2(t, b"q", 1.0, ("-D",))
+    line = next((x for x in got.wrote.splitlines() if "~~~ timing" in x), "")
+    t.check(got.rc == 0 and got.pictures >= 1 and "(started early, unused: drawn again)" in line,
+            f"another MUTOOL: rc {got.rc}, {got.pictures} pictures: {line!r}")
+
+
+def t_first_taken_over(t: T) -> None:
+    """draw() takes over the page-1 drawing started before the imports
+    (spawn_first) when it asks for the same file, mutool and height: mutool
+    called once, not twice; another height is drawn anew, the early one
+    left to main() to end -- without a terminal (t_first_early needs one)."""
+    global _first
+    s = _stub_mutool(t)
+    pdf = t.dir / "x.pdf"
+    pdf.write_bytes(b"%PDF")
+    calls = t.dir / "mutool.calls"
+    try:
+        TIMES.clear()
+        _first = spawn_first(s.mutool, str(pdf), 500)
+        px = draw(s, pdf, 1, 500)
+        t.check(px.height == 500 and len(calls.read_text(encoding="utf-8").splitlines()) == 1
+                and _first is None and "taken" in TIMES and "(started early, taken over)" in timing_line(),
+                f"{px.height} high, {calls.read_text(encoding='utf-8')!r}, {timing_line()!r}")
+        calls.unlink()
+        TIMES.clear()
+        _first = spawn_first(s.mutool, str(pdf), 500)
+        px = draw(s, pdf, 1, 600)
+        t.check(px.height == 600 and _first is not None and "(started early, unused: drawn again)" in timing_line(),
+                f"another height: {px.height} high, {timing_line()!r}")
+    finally:
+        if _first is not None:
+            _first.discard()
+        _first = None
+        TIMES.clear()
 
 
 def t_picture_answer_read_key(t: T) -> None:
@@ -3976,7 +4187,7 @@ def t_default(t: T) -> None:
 
 TESTS: Final = (t_ctrl_c_while_starting, t_no_my_term, t_column_beside_page, t_pnm_and_box, t_png_valid, t_draw_in_memory, t_page_keys,
                 t_picture_box_shape, t_column_kept, t_scroll_redraws, t_wait_draws_sharp,
-                t_picture_answer_dropped, t_picture_answer_read_key, t_blurry_first_adaptive, t_embed_api, t_pane_why, t_config, t_cli, t_complete, t_moves, t_reorder_cli,
+                t_picture_answer_dropped, t_first_early, t_first_taken_over, t_picture_answer_read_key, t_blurry_first_adaptive, t_embed_api, t_pane_why, t_config, t_cli, t_complete, t_moves, t_reorder_cli,
                 t_changes_undo, t_leftovers, t_grid, t_overview_moves, t_cli_verbs, t_forget_stale,
                 t_rename, t_trash_cli, t_print, t_changes_rename, t_edit_line,
                 t_split, t_split_cli, t_join_cli, t_embed_spec, t_pane_do, t_install, t_install_programs, t_app_real, t_default)
@@ -4014,5 +4225,6 @@ def run_tests(name_filter: str) -> int:
 
 
 if __name__ == "__main__":
+    TIMES["loaded"] = time.monotonic()
     signal.signal(signal.SIGINT, signal.default_int_handler)
     sys.exit(main(sys.argv[1:]))
