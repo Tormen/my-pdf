@@ -427,7 +427,7 @@ def _ls_set(kind: str, app_id: str) -> int:
 class Seams:
     """What the tests stand in for: the terminal's size, the picture drawn,
     what a standard stream is, which terminal it is; where the app goes,
-    the tools that build it, who runs it, LaunchServices."""
+    the tools that build it, Homebrew, who runs it, LaunchServices."""
 
     screen_size: Callable[[], tuple[int, int, int, int]] = _screen_size
     not_terminal: Callable[[int], str] = _not_terminal
@@ -438,6 +438,7 @@ class Seams:
     apps: str = "/Applications"
     osacompile: str = "/usr/bin/osacompile"
     codesign: str = "/usr/bin/codesign"
+    brew: str = "brew"                           # Homebrew, through PATH: a wrapper there may drop root to its owner
     lsregister: str = ("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework"
                        "/Support/lsregister")
     geteuid: Callable[[], int] = os.geteuid
@@ -1243,10 +1244,10 @@ def installed_build(app: Path) -> str:
     return got if isinstance(got, str) else ""
 
 
-def _tool(argv: Sequence[str], code: str, what: str) -> None:
+def _tool(argv: Sequence[str], code: str, what: str, timeout: float = 120) -> None:
     """ARGV run for WHAT; it failing is ERROR CODE with its rc and first words."""
     try:
-        r = subprocess.run(list(argv), capture_output=True, text=True, timeout=120)
+        r = subprocess.run(list(argv), capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as e:
         err(code, f"{what}: {argv[0]}: {getattr(e, 'strerror', None) or e}")
     if r.returncode:
@@ -1308,9 +1309,29 @@ def build_app(s: Settings, app: Path, want: AppBuild) -> bool:
     return old is not None
 
 
+BREW_TIMEOUT: Final = 1800       # seconds `brew install` may take: it may update Homebrew first, then build
+
+
+def programs(s: Settings) -> list[tuple[str, str]]:
+    """The programs my-pdf runs, as S names them, each with the Homebrew
+    formula that brings it: mutool draws the pages, qpdf counts and writes them."""
+    return [(s.mutool, "mupdf-tools"), (s.qpdf, "qpdf")]
+
+
 def cmd_install(s: Settings, go: bool, want: AppBuild | None = None) -> int:
-    """`--install`: whether /Applications/my-pdf.app is this my-pdf's app
-    (WANT: app_build's) -- shown; with go, as root, built and put in place (build_app)."""
+    """`--install`: whether mutool and qpdf are there and /Applications/my-pdf.app
+    is this my-pdf's app (WANT: app_build's) -- shown; with go, as root, the
+    missing formulas installed by brew, then the app built and put in place
+    (build_app). A program brew did not bring where S names it: an ERROR, before the app."""
+    import shutil
+    phase("checking mutool and qpdf")
+    missing: list[tuple[str, str]] = []
+    for path, formula in programs(s):
+        found = shutil.which(path)
+        OUT.result(f"    > {path}: {found if found and found != path else 'found' if found else f'absent -- brew {formula}'}")
+        if not found:
+            missing.append((path, formula))
+    formulas = [f for _, f in missing]
     phase("checking my-pdf.app")
     app = Path(SEAMS.apps) / APP_NAME
     want = want or app_build()
@@ -1318,14 +1339,27 @@ def cmd_install(s: Settings, go: bool, want: AppBuild | None = None) -> int:
     there = f"build {have}" if have else "another app, no build of my-pdf's" if app.exists() else "not installed"
     OUT.result(f"    > {app}: {there}; this my-pdf's: build {want.build} -- opens a PDF in an iTerm2 window "
                f"running {want.mypdf}")
-    if have == want.build:
+    todo = ([f"brew install {' '.join(formulas)}"] if formulas else []) + \
+           ([] if have == want.build else [f"{'replace' if app.exists() else 'install'} {app}"])
+    if not todo:
         OUT.result(" >>> in place -- nothing to do")
         return 0
     if not go:
-        OUT.result(f" >>> would {'replace' if app.exists() else 'install'} it -- `{want.mypdf} --install go`, as root")
+        OUT.result(f" >>> would {', then '.join(todo)} -- `{want.mypdf} --install go`, as root")
         return 0
     if SEAMS.geteuid() != 0:
-        err("101", f"--install go writes {SEAMS.apps}: needs root -- rerun under sudo: sudo {want.mypdf} --install go")
+        err("101", f"--install go would {', then '.join(todo)}: needs root -- rerun under sudo: sudo {want.mypdf} --install go")
+    if formulas:
+        phase(f"installing {' '.join(formulas)} (brew)")
+        _tool([SEAMS.brew, "install", *formulas], "108", f"brew install {' '.join(formulas)}", BREW_TIMEOUT)
+        still = [p for p, _ in missing if not shutil.which(p)]
+        if still:
+            err("109", f"{', '.join(still)}: still absent after brew install {' '.join(formulas)} -- "
+                       f"set MUTOOL and QPDF to where they are ({SCRIPT_NAME} --create-config); the app unchanged")
+        OUT.result(f" >>> installed {' '.join(formulas)} (brew): {', '.join(p for p, _ in missing)}")
+    if have == want.build:
+        OUT.result(f" >>> {app}: in place")
+        return 0
     phase(f"installing {app}")
     replaced = build_app(s, app, want)
     OUT.result(f" >>> installed {app} (build {want.build}){'; the one it replaced to the Trash' if replaced else ''}"
@@ -2239,7 +2273,8 @@ VIEWER KEYS  PageDown PageUp  the next / previous page (Fn+Down, Fn+Up)
 OPTIONS  -Q quiet  -V verbose (the first picture's time)  -D debug
          --config <FILE>  -h help
 ADMIN    --create-config [<FILE>]  --version  --run-tests [<FILTER>]
-         --install [go]   {SEAMS.apps}/{APP_NAME}: a PDF opened with it shows in an
+         --install [go]   mutool and qpdf (brew install mupdf-tools qpdf), then
+                          {SEAMS.apps}/{APP_NAME}: a PDF opened with it shows in an
                           iTerm2 window; without go only what it would do; go: as root
          --default | --no-default   as you: PDFs open with the app / Preview again
 
@@ -3642,9 +3677,11 @@ def t_install(t: T) -> None:
     replaces it, the old one to the Trash; codesign failing: an ERROR, the
     app there untouched, nothing half-built left."""
     import plistlib
-    old = SEAMS.apps, SEAMS.osacompile, SEAMS.codesign, SEAMS.geteuid
-    s = _stub_qpdf(t)
+    old = SEAMS.apps, SEAMS.osacompile, SEAMS.codesign, SEAMS.geteuid, SEAMS.brew
+    mutool = _stub_mutool(t).mutool
+    s = dataclasses.replace(_stub_qpdf(t), mutool=mutool)           # both there: no brew
     try:
+        SEAMS.brew = "/usr/bin/false"
         want = _stub_app(t)
         (t.dir / "bin").mkdir()
         (t.dir / "lib" / SCRIPT_NAME).mkdir(parents=True)
@@ -3655,7 +3692,8 @@ def t_install(t: T) -> None:
                 f"../lib's icon, another build: {app_build(t.dir / 'bin')}")
         app = t.dir / "Applications" / APP_NAME
         out = _said(lambda: cmd_install(s, False, want))
-        t.check("not installed" in out and "would install it" in out and f"build {want.build}" in out and not app.exists(), out)
+        t.check("not installed" in out and f"would install {app} --" in out and f"build {want.build}" in out
+                and "brew" not in out.split(">>>")[-1] and not app.exists(), out)
         SEAMS.geteuid = lambda: 501
         t.check(_code(lambda: cmd_install(s, True, want)) == "101" and not app.exists(), "go, not root: 101")
         SEAMS.geteuid = lambda: 0
@@ -3678,7 +3716,57 @@ def t_install(t: T) -> None:
         t.check(_code(lambda: cmd_install(s, True, want)) == "103" and installed_build(app) == newer.build
                 and sorted(x.name for x in (t.dir / "Applications").iterdir()) == [APP_NAME], "codesign failing: 103, nothing changed")
     finally:
-        SEAMS.apps, SEAMS.osacompile, SEAMS.codesign, SEAMS.geteuid = old
+        SEAMS.apps, SEAMS.osacompile, SEAMS.codesign, SEAMS.geteuid, SEAMS.brew = old
+
+
+def t_install_programs(t: T) -> None:
+    """--install with mutool absent where MUTOOL names it (ada, 2026-11-30:
+    `/opt/homebrew/bin/mutool: absent`, and --install said only the app's
+    state): said, with its formula; without go nothing run; go as not root:
+    an ERROR, brew not run; as root `brew install mupdf-tools` alone, then
+    the app; again: in place, brew not run. brew failing: an ERROR, the app
+    untouched; brew bringing nothing where MUTOOL says: an ERROR, the app untouched."""
+    old = SEAMS.apps, SEAMS.osacompile, SEAMS.codesign, SEAMS.geteuid, SEAMS.brew
+    real = _stub_mutool(t).mutool
+    where = t.dir / "homebrew" / "mutool"                  # MUTOOL: not there until brew brings it
+    s = dataclasses.replace(_stub_qpdf(t), mutool=str(where))
+    brew = t.dir / "brew"
+    brew.write_text(f"""#!/bin/sh
+printf '%s\\n' "$*" >> {str(t.dir / 'brew.calls')!r}
+[ -f {str(t.dir / 'brew.fail')!r} ] && {{ echo 'Error: No such formula' >&2; exit 1; }}
+[ -f {str(t.dir / 'brew.none')!r} ] && exit 0
+mkdir -p {str(where.parent)!r} && cp {real!r} {str(where)!r}
+""", encoding="utf-8")
+    brew.chmod(0o755)
+    calls = t.dir / "brew.calls"
+
+    def brewed() -> list[str]:
+        return calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
+    try:
+        SEAMS.brew = str(brew)
+        want = _stub_app(t)
+        app = t.dir / "Applications" / APP_NAME
+        out = _said(lambda: cmd_install(s, False, want))
+        t.check(f"{where}: absent -- brew mupdf-tools" in out and f"{s.qpdf}: found" in out
+                and f"would brew install mupdf-tools, then install {app} --" in out and not brewed() and not app.exists(), out)
+        SEAMS.geteuid = lambda: 501
+        t.check(_code(lambda: cmd_install(s, True, want)) == "101" and not brewed() and not app.exists(), "go, not root: 101")
+        SEAMS.geteuid = lambda: 0
+        out = _said(lambda: cmd_install(s, True, want))
+        t.check(brewed() == ["install mupdf-tools"] and where.is_file() and f"installed mupdf-tools (brew): {where}" in out
+                and installed_build(app) == want.build, f"{out!r} {brewed()}")
+        t.check("in place -- nothing to do" in _said(lambda: cmd_install(s, True, want)) and len(brewed()) == 1, "again: in place")
+        where.unlink(missing_ok=True)
+        (t.dir / "brew.fail").write_bytes(b"")
+        e = _code(lambda: cmd_install(s, True, want))
+        t.check(e == "108" and not where.exists() and installed_build(app) == want.build, f"brew failing: {e}")
+        (t.dir / "brew.fail").unlink()
+        (t.dir / "brew.none").write_bytes(b"")
+        newer = dataclasses.replace(want, build="0" * 12)
+        e = _code(lambda: cmd_install(s, True, newer))
+        t.check(e == "109" and installed_build(app) == want.build, f"brew bringing nothing: {e}, {installed_build(app)}")
+    finally:
+        SEAMS.apps, SEAMS.osacompile, SEAMS.codesign, SEAMS.geteuid, SEAMS.brew = old
 
 
 def t_app_real(t: T) -> None:
@@ -3689,10 +3777,11 @@ def t_app_real(t: T) -> None:
     name ending .app). No osacompile (not a Mac): skipped."""
     if not os.access(SEAMS.osacompile, os.X_OK):
         return
-    old = SEAMS.apps, SEAMS.geteuid
-    s = _stub_qpdf(t)
+    old = SEAMS.apps, SEAMS.geteuid, SEAMS.brew
+    mutool = _stub_mutool(t).mutool
+    s = dataclasses.replace(_stub_qpdf(t), mutool=mutool)           # both there: no brew
     try:
-        SEAMS.apps, SEAMS.geteuid = str(t.dir / "Applications"), lambda: 0
+        SEAMS.apps, SEAMS.geteuid, SEAMS.brew = str(t.dir / "Applications"), lambda: 0, "/usr/bin/false"
         (t.dir / "Applications").mkdir()
         (t.dir / ICNS).write_bytes(b"ICON")
         want = app_build(t.dir)
@@ -3704,7 +3793,7 @@ def t_app_real(t: T) -> None:
                 f"{out!r} codesign --verify [rc {v.returncode}] {v.stderr.strip()[:200]}")
         t.check("in place -- nothing to do" in _said(lambda: cmd_install(s, True, want)), "again: in place")
     finally:
-        SEAMS.apps, SEAMS.geteuid = old
+        SEAMS.apps, SEAMS.geteuid, SEAMS.brew = old
 
 
 def t_default(t: T) -> None:
@@ -3753,7 +3842,7 @@ TESTS: Final = (t_ctrl_c_while_starting, t_no_my_term, t_column_beside_page, t_p
                 t_picture_box_shape, t_column_kept, t_scroll_redraws, t_wait_draws_sharp, t_blurry_first_adaptive, t_embed_api, t_pane_why, t_config, t_cli, t_complete, t_moves, t_reorder_cli,
                 t_changes_undo, t_leftovers, t_grid, t_overview_moves, t_cli_verbs, t_forget_stale,
                 t_rename, t_trash_cli, t_print, t_changes_rename, t_edit_line,
-                t_split, t_split_cli, t_join_cli, t_embed_spec, t_pane_do, t_install, t_app_real, t_default)
+                t_split, t_split_cli, t_join_cli, t_embed_spec, t_pane_do, t_install, t_install_programs, t_app_real, t_default)
 
 
 def run_tests(name_filter: str) -> int:

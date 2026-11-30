@@ -99,9 +99,11 @@ working, as early as possible. Standalone, and as a module other tools embed
   `do(key, fd, put)` runs one (None: not one of them) and `undo()` takes the
   last back, each answering a `Did`: the line to say, the file shown now
   (None after trash), the files made and gone. A host checks `API`.
-- **The app.** `my-pdf --install` says whether `/Applications/my-pdf.app` is
-  this my-pdf's (its build id) and what it would do; `my-pdf --install go`, as
-  root, builds it there: an AppleScript applet (osacompile, signed ad hoc)
+- **The app.** `my-pdf --install` says whether mutool and qpdf are there
+  (MUTOOL, QPDF) and whether `/Applications/my-pdf.app` is this my-pdf's (its
+  build id), and what it would do; `my-pdf --install go`, as root, first runs
+  `brew install` for the missing ones (mupdf-tools, qpdf), then builds the app
+  there: an AppleScript applet (osacompile, signed ad hoc)
   whose "Open With > my-pdf" -- or a double-click, once it is the default --
   opens an iTerm2 window running this `my-pdf` on the file. The app it
   replaces goes to the Trash; a failed build changes nothing. The first time,
@@ -130,7 +132,7 @@ working, as early as possible. Standalone, and as a module other tools embed
 - **Install.** Clone my-term and my-pdf into one folder -- here `my_term.py`
   is a link to `../my-term/my_term.py` -- and link `my-pdf` into a folder on
   PATH (`ln -s "$PWD/my-pdf/my-pdf" ~/bin/`): it finds `my_term.py` through
-  the link. Then `sudo my-pdf --install go` for the app.
+  the link. Then `sudo my-pdf --install go` for mutool, qpdf and the app.
 
 ## Learned
 
