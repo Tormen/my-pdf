@@ -45,7 +45,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Final, Mapping, NoReturn, Protocol, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Final, Mapping, NoReturn, Protocol, Sequence
 
 if TYPE_CHECKING:
     from my_term import Terminal
@@ -247,17 +247,31 @@ MY_TERM: Final = "my_term.py"
 MY_TERM_HOME: Final = "https://github.com/Tormen/my-term"
 
 
+def part_places(name: str, here: Path | None = None) -> tuple[Path, Path]:
+    """Where this copy's part NAME may be: beside this file -- HERE, its
+    folder once links are followed -- then where my-rollout deploys it, a
+    module (.py) into ../lib/my-pdf, any other part into ../lib beside that."""
+    here = here or Path(os.path.realpath(__file__)).parent
+    lib = here.parent / "lib"
+    return here / name, (lib / SCRIPT_NAME if name.endswith(".py") else lib) / name
+
+
+def part(name: str, here: Path | None = None) -> Path | None:
+    """This copy's part NAME (my_term.py, the app's icon), the first of its
+    part_places that is there. None: in neither."""
+    return next((p for p in part_places(name, here) if p.is_file()), None)
+
+
 def my_term_file() -> str | None:
-    """Where my_term.py is -- beside this file, else in ../lib/my-pdf -- and
-    importable from: the folder is added at the END of sys.path, so a host
-    that loads this file never has its own modules shadowed. None: neither."""
-    here = os.path.dirname(os.path.realpath(__file__))
-    for d in (here, os.path.join(os.path.dirname(here), "lib", SCRIPT_NAME)):
-        if os.path.isfile(os.path.join(d, MY_TERM)):
-            if d not in sys.path:
-                sys.path.append(d)
-            return os.path.join(d, MY_TERM)
-    return None
+    """Where my_term.py is (part) and importable from: its folder is added
+    at the END of sys.path, so a host that loads this file never has its own
+    modules shadowed. None: in neither place."""
+    p = part(MY_TERM)
+    if p is None:
+        return None
+    if str(p.parent) not in sys.path:
+        sys.path.append(str(p.parent))
+    return str(p)
 
 
 def terminal() -> Terminal:
@@ -331,10 +345,89 @@ def no_pictures(term: Terminal) -> str:
     return f"{name} inside tmux: not yet seen to draw through it"
 
 
+# The app, /Applications/my-pdf.app: an AppleScript applet whose `on open`
+# has iTerm2 open a window running my-pdf on each file -- iTerm2's own
+# scripting, so it lives in this section. MYPDF is my-pdf's path as
+# `--install go` was run (an AppleScript string).
+_AS_APP: Final = """\
+property myPdf : MYPDF
+
+on open theFiles
+  repeat with f in theFiles
+    openInITerm(POSIX path of f)
+  end repeat
+end open
+
+on run
+  display dialog "my-pdf shows a PDF in an iTerm2 window: open one with it (Finder: Open With > my-pdf)" buttons {"OK"} default button 1 with title "my-pdf"
+end run
+
+on openInITerm(p)
+  set cmd to quoted form of myPdf & " " & quoted form of p & " || { echo; read '?press Return to close '; }"
+  -- compiled when a PDF is opened, not when the app is built: iTerm2's
+  -- terms are known only on a Mac that has iTerm2
+  run script "on run {c}
+tell application id \\"com.googlecode.iterm2\\"
+activate
+create window with default profile command c
+end tell
+end run" with parameters {"/bin/zsh -lc " & quoted form of cmd}
+end openInITerm
+"""
+APP_ID: Final = "io.github.tormen.my-pdf"       # the app's bundle id: what LaunchServices knows it by
+PDF_TYPE: Final = "com.adobe.pdf"
+PREVIEW_ID: Final = "com.apple.Preview"          # --no-default gives PDFs back to it
+_UTF8: Final = 0x08000100                        # kCFStringEncodingUTF8
+_ALL_ROLES: Final = 0xFFFFFFFF                   # kLSRolesAll
+
+
+def _launch_services() -> tuple[Any, Any]:
+    """CoreFoundation and CoreServices through ctypes, their signatures set -- loaded only for --default."""
+    import ctypes
+    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    ls = ctypes.CDLL("/System/Library/Frameworks/CoreServices.framework/CoreServices")
+    cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+    cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+    cf.CFStringGetCString.restype = ctypes.c_bool
+    cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+    cf.CFRelease.argtypes = [ctypes.c_void_p]
+    ls.LSCopyDefaultRoleHandlerForContentType.restype = ctypes.c_void_p
+    ls.LSCopyDefaultRoleHandlerForContentType.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    ls.LSSetDefaultRoleHandlerForContentType.restype = ctypes.c_int32
+    ls.LSSetDefaultRoleHandlerForContentType.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]
+    return cf, ls
+
+
+def _ls_get(kind: str) -> str:
+    """The bundle id that opens KIND (a content type) for this user; "" when none is set."""
+    import ctypes
+    cf, ls = _launch_services()
+    t = cf.CFStringCreateWithCString(None, kind.encode(), _UTF8)
+    h = ls.LSCopyDefaultRoleHandlerForContentType(t, _ALL_ROLES)
+    buf = ctypes.create_string_buffer(1024)
+    got = buf.value.decode() if h and cf.CFStringGetCString(h, buf, len(buf), _UTF8) else ""
+    for ref in (t, h):
+        if ref:
+            cf.CFRelease(ref)
+    return got
+
+
+def _ls_set(kind: str, app_id: str) -> int:
+    """APP_ID opens KIND for this user from now on: LaunchServices' status, 0 when done."""
+    cf, ls = _launch_services()
+    t = cf.CFStringCreateWithCString(None, kind.encode(), _UTF8)
+    a = cf.CFStringCreateWithCString(None, app_id.encode(), _UTF8)
+    rc = int(ls.LSSetDefaultRoleHandlerForContentType(t, _ALL_ROLES, a))
+    cf.CFRelease(t)
+    cf.CFRelease(a)
+    return rc
+
+
 @dataclass
 class Seams:
     """What the tests stand in for: the terminal's size, the picture drawn,
-    what a standard stream is, which terminal it is."""
+    what a standard stream is, which terminal it is; where the app goes,
+    the tools that build it, who runs it, LaunchServices."""
 
     screen_size: Callable[[], tuple[int, int, int, int]] = _screen_size
     not_terminal: Callable[[int], str] = _not_terminal
@@ -342,6 +435,14 @@ class Seams:
     picture: Callable[[Terminal | None, bytes, int, int, int, int], bool] = picture
     qlmanage: str = "/usr/bin/qlmanage"          # Quick Look, where the terminal draws no pictures
     osascript: str = "/usr/bin/osascript"        # the print dialog's script (Preview)
+    apps: str = "/Applications"
+    osacompile: str = "/usr/bin/osacompile"
+    codesign: str = "/usr/bin/codesign"
+    lsregister: str = ("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework"
+                       "/Support/lsregister")
+    geteuid: Callable[[], int] = os.geteuid
+    ls_get: Callable[[str], str] = _ls_get
+    ls_set: Callable[[str, str], int] = _ls_set
 
 
 SEAMS = Seams()
@@ -686,14 +787,13 @@ def leftovers(pdf: Path) -> list[Path]:
         return []
 
 
-def write_pages(s: Settings, pdf: Path, order: Sequence[int]) -> Path:
-    """PDF with its pages in ORDER, by qpdf (its bookmarks and text layer
-    kept): written whole beside it first, then put in its place by one
-    rename; the version it replaced kept beside it as a hidden hard link --
-    returned, for the Trash or for undo. Nothing changes when qpdf fails."""
+def qpdf_new(s: Settings, pdf: Path, pages: Sequence[str]) -> Path:
+    """A new file of PAGES -- qpdf's `--pages` arguments, files and their
+    ranges -- written by qpdf (bookmarks and text layer kept) beside PDF as
+    `.<name>.my-pdf-new`: its path. When qpdf fails, an ERROR, and nothing is left."""
     tmp = pdf.with_name(f".{pdf.name}.my-pdf-new")
     try:
-        r = subprocess.run([s.qpdf, str(pdf), "--pages", str(pdf), ranges(order), "--", str(tmp)],
+        r = subprocess.run([s.qpdf, str(pdf), "--pages", *pages, "--", str(tmp)],
                            capture_output=True, text=True, timeout=300)
     except (OSError, subprocess.TimeoutExpired) as e:
         tmp.unlink(missing_ok=True)
@@ -701,6 +801,19 @@ def write_pages(s: Settings, pdf: Path, order: Sequence[int]) -> Path:
     if r.returncode not in (0, 3) or not tmp.is_file():       # 3: qpdf's warnings, the file written
         tmp.unlink(missing_ok=True)
         err("064", f"{pdf}: qpdf refused [rc {r.returncode}]: {r.stderr.strip()[:200]} -- nothing changed")
+    return tmp
+
+
+def write_pages(s: Settings, pdf: Path, order: Sequence[int]) -> Path:
+    """PDF with its pages in ORDER (write_new)."""
+    return write_new(s, pdf, [str(pdf), ranges(order)])
+
+
+def write_new(s: Settings, pdf: Path, pages: Sequence[str]) -> Path:
+    """PDF made of PAGES (qpdf_new), put in its place by one rename; the
+    version it replaced kept beside it as a hidden hard link -- returned,
+    for the Trash or for undo. Nothing changes when qpdf fails."""
+    tmp = qpdf_new(s, pdf, pages)
     old = old_name(pdf)
     try:
         os.link(pdf, old)
@@ -725,63 +838,195 @@ def to_trash(s: Settings, path: Path) -> None:
 
 @dataclass(frozen=True)
 class Change:
-    """One change the viewer made: PDF as it is now, and what it was -- the
-    hidden OLD version a rewrite replaced, or the name WAS before a rename."""
+    """One change the viewer made, as it is taken back: each (SRC, PLACE) of
+    BACK renamed back -- a hidden old version over the file it was, a
+    renamed file to its old name; the files it MADE removed, but a PLACE;
+    then SHOW is the file to show, at PAGE (0: the page shown). HIDDEN: the
+    SRCs are hidden versions, for the Trash once the viewer ends."""
 
-    pdf: Path
-    old: Path | None = None
-    was: Path | None = None
+    show: Path
+    back: tuple[tuple[Path, Path], ...]
+    made: tuple[Path, ...] = ()
+    hidden: bool = True
+    page: int = 0
 
     def __post_init__(self) -> None:
-        assert (self.old is None) != (self.was is None), "a rewrite or a rename"
+        assert self.back, "a change puts something back"
 
 
 class Changes:
     """The viewer's changes to files, newest last: `u` takes the newest back
-    (a rewrite's old version put back, a rename undone); end() gives the old
-    versions still kept to the Trash, a line each."""
+    (undo); end() gives the hidden versions still kept to the Trash, a line each."""
 
     def __init__(self, s: Settings) -> None:
         self.s = s
         self.kept: list[Change] = []
 
     def keep(self, pdf: Path, old: Path) -> None:
-        self.kept.append(Change(pdf, old=old))
+        """PDF rewritten, OLD its version before (write_new)."""
+        self.kept.append(Change(pdf, ((old, pdf),), (pdf,)))
 
     def renamed(self, was: Path, now: Path) -> None:
-        self.kept.append(Change(now, was=was))
+        self.kept.append(Change(was, ((now, was),), hidden=False))
+
+    def add(self, change: Change) -> None:
+        self.kept.append(change)
 
     def undo(self) -> Path | None:
-        """The newest change taken back -- the file's path now, or None when
-        there is none. A rename back onto a name taken meanwhile is an ERROR,
-        and the change stays."""
+        """The newest change taken back -- the file to show now, or None when
+        there is none. A name taken meanwhile that it would put a file back
+        on is an ERROR, and the change stays."""
         if not self.kept:
             return None
         c = self.kept[-1]
-        if c.old is not None:
-            os.replace(c.old, c.pdf)
-            self.kept.pop()
-            return c.pdf
-        assert c.was is not None
-        if os.path.lexists(c.was):
-            err("085", f"{c.was} exists again -- the rename is not taken back")
-        os.rename(c.pdf, c.was)
+        places = [place for _, place in c.back]
+        for place in places:
+            if place not in c.made and os.path.lexists(place):
+                err("085", f"{place} exists again -- the change is not taken back")
+        for src, place in c.back:
+            os.replace(src, place)
+        for m in c.made:
+            if m not in places:
+                m.unlink(missing_ok=True)
         self.kept.pop()
-        return c.was
+        return c.show
 
     def end(self) -> list[str]:
-        """Every old version kept into the Trash: what to say about each."""
+        """Every hidden version kept into the Trash: what to say about each."""
         said: list[str] = []
         for c in self.kept:
-            if c.old is None:
-                continue
-            try:
-                to_trash(self.s, c.old)
-                said.append(f"{c.pdf}: the version before the change to the Trash")
-            except PdfError as e:
-                said.append(f"ERROR {e.code} [2]: {e.text} -- it stays beside {c.pdf.name}")
+            for src, place in c.back if c.hidden else ():
+                what = "the version before the change" if place in c.made else "the file"
+                try:
+                    to_trash(self.s, src)
+                    said.append(f"{place}: {what} to the Trash")
+                except PdfError as e:
+                    said.append(f"ERROR {e.code} [2]: {e.text} -- it stays beside {place.name}")
         self.kept = []
         return said
+
+
+def hide(path: Path) -> Path:
+    """PATH renamed to a free hidden name beside it (old_name) -- kept there
+    for undo, for the Trash once the viewer ends: that name."""
+    h = old_name(path)
+    try:
+        os.rename(path, h)
+    except OSError as e:
+        err("100", f"{path}: {e.strerror or e} -- nothing changed")
+    return h
+
+
+@dataclass(frozen=True)
+class Part:
+    """A file split makes: PATH, of the pages FIRST to LAST."""
+
+    path: Path
+    first: int
+    last: int
+
+    def __post_init__(self) -> None:
+        assert 1 <= self.first <= self.last, "a part of pages that exist"
+
+    @property
+    def pages(self) -> str:
+        """Its pages as qpdf's range and as said: `3-12`, or `3` alone."""
+        return f"{self.first}-{self.last}" if self.last > self.first else str(self.first)
+
+    @property
+    def count(self) -> int:
+        return self.last - self.first + 1
+
+
+def split_starts(n: int, words: Sequence[str]) -> list[int]:
+    """The pages of an N-page file that WORDS start a part at -- `3 7` or
+    `3,7`: each from 2 to N, sorted, once. Anything else an ERROR."""
+    nums = [w for word in words for w in re.split(r"[,\s]+", word) if w]
+    if not nums:
+        err("091", f"split: before which page? -- `split report.pdf 3 7` makes pages 1-2, 3-6, 7-end ({SCRIPT_NAME} --help)")
+    if n < 2:
+        err("090", f"the file has {n} page -- nothing to split")
+    starts: set[int] = set()
+    for w in nums:
+        if not w.isdigit():
+            err("089", f"'{w}': no page number -- nothing split")
+        if not 2 <= int(w) <= n:
+            err("090", f"page {w}: a part starts at a page from 2 to {n} -- nothing split")
+        starts.add(int(w))
+    return sorted(starts)
+
+
+def split_pdf(s: Settings, pdf: Path, starts: Sequence[int], n: int) -> list[Part]:
+    """PDF's N pages in parts, one starting at each of STARTS and the first
+    at page 1, written beside it as `<name> p1-2.pdf` (`<name> p3.pdf` for
+    one page) -- never over a file there. PDF stays as it is; when a part
+    fails, an ERROR, and none of them is left."""
+    bounds = [1, *starts, n + 1]
+    parts = [Part(pdf.with_name(f"{pdf.stem} p{a}-{b - 1}{pdf.suffix}" if b - 1 > a else f"{pdf.stem} p{a}{pdf.suffix}"), a, b - 1)
+             for a, b in zip(bounds, bounds[1:])]
+    for p in parts:
+        if os.path.lexists(p.path):
+            err("092", f"{p.path} exists -- never written over, nothing split")
+    made: list[Path] = []
+    try:
+        for p in parts:
+            tmp = qpdf_new(s, pdf, [str(pdf), p.pages])
+            try:
+                os.link(tmp, p.path)            # never over a file that came meanwhile
+            except OSError as e:
+                err("093", f"{p.path}: {e.strerror or e} -- nothing split")
+            finally:
+                tmp.unlink(missing_ok=True)
+            made.append(p.path)
+    except PdfError:
+        for m in made:
+            m.unlink(missing_ok=True)
+        raise
+    return parts
+
+
+@dataclass(frozen=True)
+class Joined:
+    """What join_pdf did: OLD, the file's version before, hidden beside it;
+    ADDED, the pages that came in; SAID, in words: `annex.pdf's 3 pages after its 12, 15 in all`."""
+
+    old: Path
+    added: int
+    said: str
+
+
+def join_pdf(s: Settings, pdf: Path, others: Sequence[Path], before: bool) -> Joined:
+    """PDF with every page of OTHERS after its own -- BEFORE: ahead of them
+    -- by write_new. OTHERS stay as they are. One missing, PDF itself, one
+    named twice or one qpdf cannot count: an ERROR, and nothing changes."""
+    def ident(p: Path) -> tuple[int, int]:
+        st = os.stat(p)
+        return st.st_dev, st.st_ino
+    if not pdf.is_file():
+        err("020", f"{pdf}: no such file")
+    seen = {ident(pdf)}
+    counts: list[str] = []
+    added = 0
+    for o in others:
+        if not o.is_file():
+            err("020", f"{o}: no such file")
+        if ident(o) == ident(pdf):
+            err("094", f"{o} is {pdf} itself -- nothing joined")
+        if ident(o) in seen:
+            err("095", f"{o} named twice -- nothing joined")
+        seen.add(ident(o))
+        k = page_count(s, o)
+        if not k:
+            err("070", f"{o}: qpdf cannot count its pages -- no PDF?")
+        added += k
+        counts.append(f"{o.name}'s {k}")
+    n = page_count(s, pdf)
+    if not n:
+        err("070", f"{pdf}: qpdf cannot count its pages -- no PDF?")
+    mine = [str(pdf), "1-z"]
+    theirs = [w for o in others for w in (str(o), "1-z")]
+    old = write_new(s, pdf, theirs + mine if before else mine + theirs)
+    return Joined(old, added, f"{', '.join(counts)} page(s) {'before' if before else 'after'} its {n}, {n + added} in all")
 
 
 def new_name(pdf: Path, new: str) -> Path:
@@ -916,6 +1161,205 @@ def cmd_reorder(s: Settings, words: Sequence[str]) -> int:
     return 0
 
 
+def cmd_split(s: Settings, words: Sequence[str]) -> int:
+    """`split <FILE> <PAGE>..`: a new file starting at each PAGE beside it
+    (split_pdf), FILE to the Trash, one line."""
+    if len(words) < 2:
+        err("091", f"split: <FILE> <PAGE>.. -- `split report.pdf 3 7` makes pages 1-2, 3-6, 7-end ({SCRIPT_NAME} --help)")
+    pdf = Path(words[0])
+    if not pdf.is_file():
+        err("020", f"{pdf}: no such file")
+    phase(f"splitting {pdf}")
+    n = page_count(s, pdf)
+    if not n:
+        err("070", f"{pdf}: qpdf cannot count its pages -- no PDF?")
+    parts = split_pdf(s, pdf, split_starts(n, words[1:]), n)
+    to_trash(s, pdf)
+    OUT.result(f"{pdf} -> {', '.join(str(p.path) for p in parts)}  (pages {', '.join(p.pages for p in parts)}; the file to the Trash)")
+    return 0
+
+
+def cmd_join(s: Settings, words: Sequence[str], before: bool) -> int:
+    """`append|prepend <FILE> <OTHER>..`: every OTHER's pages after FILE's
+    (BEFORE: ahead of them), FILE's old version and each OTHER to the Trash, one line."""
+    verb = "prepend" if before else "append"
+    if len(words) < 2:
+        err("096", f"{verb}: <FILE> <OTHER>.. -- `{verb} report.pdf annex.pdf` ({SCRIPT_NAME} --help)")
+    pdf, others = Path(words[0]), [Path(w) for w in words[1:]]
+    phase(f"{verb}ing to {pdf}")
+    j = join_pdf(s, pdf, others, before)
+    to_trash(s, j.old)
+    for o in others:
+        to_trash(s, o)
+    OUT.result(f"{pdf} -> {pdf}  ({j.said}; {', '.join(o.name for o in others)} and the version before to the Trash)")
+    return 0
+
+
+APP_NAME: Final = f"{SCRIPT_NAME}.app"
+ICNS: Final = f"{SCRIPT_NAME}.icns"              # built once from my-pdf-icon.svg, committed; a part of the deployed copy
+_APP_KEYS: Final[dict[str, object]] = {           # what the applet's Info.plist gets on top of osacompile's
+    "CFBundleIdentifier": APP_ID, "CFBundleName": SCRIPT_NAME, "CFBundleIconFile": SCRIPT_NAME,
+    "CFBundleDocumentTypes": [{"CFBundleTypeName": "PDF document", "LSItemContentTypes": [PDF_TYPE],
+                               "CFBundleTypeRole": "Viewer", "LSHandlerRank": "Alternate"}],
+    "NSAppleEventsUsageDescription": "my-pdf opens the PDF in an iTerm2 window.",
+}
+_APP_DROPPED: Final = ("CFBundleIconName",)      # osacompile's icon in Assets.car would win over CFBundleIconFile
+
+
+@dataclass(frozen=True)
+class AppBuild:
+    """The app this my-pdf installs: its script (my-pdf's path in it), the
+    icon, and their build id -- what --install compares with the app there."""
+
+    mypdf: str
+    script: str
+    icns: Path
+    build: str
+
+
+def app_build(here: Path | None = None) -> AppBuild:
+    """This my-pdf's app: its path as run (a link stays a link), its icon
+    a part of this copy (part; HERE for the tests); no icon: an ERROR."""
+    import hashlib
+    here = here or Path(os.path.realpath(__file__)).parent
+    icns = part(ICNS, here)
+    if icns is None:
+        err("106", f"no {' nor '.join(str(p) for p in part_places(ICNS, here))} -- "
+                   f"its .my-rollout.local line names it as a part")
+    mypdf = os.path.abspath(__file__)
+    script = _AS_APP.replace("MYPDF", '"' + mypdf.replace("\\", "\\\\").replace('"', '\\"') + '"')
+    h = hashlib.sha256(script.encode() + repr(sorted(_APP_KEYS.items())).encode() + icns.read_bytes())
+    return AppBuild(mypdf, script, icns, h.hexdigest()[:12])
+
+
+def installed_build(app: Path) -> str:
+    """The build id in APP's Info.plist; "" when there is none or it cannot be read."""
+    import plistlib
+    try:
+        with (app / "Contents" / "Info.plist").open("rb") as f:
+            got = plistlib.load(f).get("MyPdfBuild", "")
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return ""
+    return got if isinstance(got, str) else ""
+
+
+def _tool(argv: Sequence[str], code: str, what: str) -> None:
+    """ARGV run for WHAT; it failing is ERROR CODE with its rc and first words."""
+    try:
+        r = subprocess.run(list(argv), capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        err(code, f"{what}: {argv[0]}: {getattr(e, 'strerror', None) or e}")
+    if r.returncode:
+        err(code, f"{what} [rc {r.returncode}]: {(r.stderr or r.stdout).strip()[:200]}")
+
+
+def build_app(s: Settings, app: Path, want: AppBuild) -> bool:
+    """WANT built beside APP -- osacompile's applet, its Info.plist and icon
+    set, signed ad hoc -- then put in APP's place by one rename; the app it
+    replaces to the Trash: whether there was one. Nothing changes when a
+    step fails: the half-built app is removed."""
+    import plistlib
+    import shutil
+    import tempfile
+    new = app.with_name(f".my-pdf-new.{app.name}")  # osacompile makes a bundle only for a name ending .app
+
+    def drop() -> None:
+        """NEW gone, a bundle or a file."""
+        if new.is_dir() and not new.is_symlink():
+            shutil.rmtree(new)
+        else:
+            new.unlink(missing_ok=True)
+
+    drop()                                          # a run that ended early: its own half-built app
+    try:
+        with tempfile.TemporaryDirectory(prefix="my-pdf-app.") as d:
+            src = Path(d) / f"{SCRIPT_NAME}.applescript"
+            src.write_text(want.script, encoding="utf-8")
+            _tool([SEAMS.osacompile, "-o", str(new), str(src)], "102", f"{new}: osacompile")
+        plist = new / "Contents" / "Info.plist"
+        res = new / "Contents" / "Resources"
+        try:
+            with plist.open("rb") as f:
+                keys = plistlib.load(f)
+            for k in _APP_DROPPED:
+                keys.pop(k, None)
+            keys.update(_APP_KEYS, MyPdfBuild=want.build)
+            with plist.open("wb") as f:
+                plistlib.dump(keys, f)
+            for gone in ("droplet.icns", "Assets.car"):
+                (res / gone).unlink(missing_ok=True)
+            shutil.copyfile(want.icns, res / ICNS)
+        except (OSError, ValueError, plistlib.InvalidFileException) as e:
+            err("103", f"{new}: its Info.plist and icon: {getattr(e, 'strerror', None) or e}")
+        _tool([SEAMS.codesign, "--force", "--sign", "-", str(new)], "103", f"{new}: codesign")
+    except PdfError:
+        drop()
+        raise
+    old = hide(app) if app.exists() else None
+    try:
+        os.rename(new, app)
+    except OSError as e:
+        if old is not None:
+            os.rename(old, app)
+        drop()
+        err("103", f"{app}: {e.strerror or e} -- nothing changed")
+    if old is not None:
+        to_trash(s, old)
+    return old is not None
+
+
+def cmd_install(s: Settings, go: bool, want: AppBuild | None = None) -> int:
+    """`--install`: whether /Applications/my-pdf.app is this my-pdf's app
+    (WANT: app_build's) -- shown; with go, as root, built and put in place (build_app)."""
+    phase("checking my-pdf.app")
+    app = Path(SEAMS.apps) / APP_NAME
+    want = want or app_build()
+    have = installed_build(app)
+    there = f"build {have}" if have else "another app, no build of my-pdf's" if app.exists() else "not installed"
+    OUT.result(f"    > {app}: {there}; this my-pdf's: build {want.build} -- opens a PDF in an iTerm2 window "
+               f"running {want.mypdf}")
+    if have == want.build:
+        OUT.result(" >>> in place -- nothing to do")
+        return 0
+    if not go:
+        OUT.result(f" >>> would {'replace' if app.exists() else 'install'} it -- `{want.mypdf} --install go`, as root")
+        return 0
+    if SEAMS.geteuid() != 0:
+        err("101", f"--install go writes {SEAMS.apps}: needs root -- rerun under sudo: sudo {want.mypdf} --install go")
+    phase(f"installing {app}")
+    replaced = build_app(s, app, want)
+    OUT.result(f" >>> installed {app} (build {want.build}){'; the one it replaced to the Trash' if replaced else ''}"
+               f" -- `{SCRIPT_NAME} --default`, as you, makes it what opens your PDFs")
+    return 0
+
+
+def cmd_default(on: bool) -> int:
+    """`--default`: my-pdf.app opens this user's PDFs from now on (a
+    double-click: an iTerm2 window); `--no-default`: Preview again, only when
+    my-pdf.app is what opens them. One line, the app before beside the one now."""
+    if SEAMS.geteuid() == 0:
+        err("107", f"--{'' if on else 'no-'}default sets YOUR PDFs' app: run it as you, not as root -- nothing changed")
+    app = Path(SEAMS.apps) / APP_NAME
+    before = SEAMS.ls_get(PDF_TYPE)
+    want = APP_ID if on else PREVIEW_ID
+    if not on and before != APP_ID:
+        OUT.result(f"PDFs ({PDF_TYPE}): {before or 'none set'} -- not my-pdf, nothing changed")
+        return 0
+    if before == want:
+        OUT.result(f"PDFs ({PDF_TYPE}): {want} already -- nothing changed")
+        return 0
+    if on:
+        if not app.is_dir():
+            err("104", f"{app} is not installed -- `{SCRIPT_NAME} --install go`, as root, first; nothing changed")
+        _tool([SEAMS.lsregister, "-f", str(app)], "105", f"{app}: lsregister")      # known to this user's LaunchServices
+    rc = SEAMS.ls_set(PDF_TYPE, want)
+    now = SEAMS.ls_get(PDF_TYPE)
+    if rc or now != want:
+        err("105", f"PDFs ({PDF_TYPE}): LaunchServices refused {want} [{rc}] -- still {now or 'none set'}")
+    OUT.result(f"PDFs ({PDF_TYPE}): {before or 'none set'} -> {now}")
+    return 0
+
+
 BLURRY: Final = 400              # the quick first picture's height in pixels, shown only while the sharp one is not ready
 Key = tuple[Path, int, int]      # a drawing: (file, page, height)
 
@@ -1044,6 +1488,63 @@ PAGE_DOWN: Final = "\x1b[6~"
 PAGE_UP: Final = "\x1b[5~"
 PAGE_KEYS: Final = ("+", "=", "-", "0", *PAGE_ARROWS, PAGE_DOWN, PAGE_UP)
 
+FUNCTIONS: Final = {"reorder": "o", "rename": "r", "trash": "T", "split": "s", "append": "a", "prepend": "p", "print": "P"}
+LABELS: Final = {"reorder": "overview", "rename": "rename", "trash": "Trash", "split": "split here",
+                 "append": "append", "prepend": "prepend", "print": "Print"}
+
+
+def embed(spec: str, own: Sequence[str] = ()) -> dict[str, str]:
+    """The functions SPEC turns on, as the keys typed (a cascade) -> the
+    function. SPEC: `<function>` or `<function>=<keys>`, comma-separated,
+    behind an optional `<prefix>-` for all -- `e-split,append` is `e s`,
+    `e a`; `split=es,trash=eT` names each; `all` every function on its
+    viewer key. A function not named is off; "" turns none on. An unknown
+    function, one named twice, a cascade twice or the start of another, a
+    first key a page key or the host's own (OWN) takes: an ERROR."""
+    if not spec.strip():
+        return {}
+    m = re.fullmatch(r"([^,=-]+)-(.+)", spec.strip())
+    prefix, body = (m.group(1), m.group(2)) if m else ("", spec.strip())
+    on: dict[str, str] = {}
+    for entry in body.split(","):
+        name, eq, keys = entry.strip().partition("=")
+        if name == "all" and eq:
+            err("097", f"'{entry}': all takes each function's own key -- name a function to give it another")
+        if name != "all" and name not in FUNCTIONS:
+            err("097", f"'{name}': no function -- {', '.join(FUNCTIONS)} or all")
+        if eq and not keys:
+            err("097", f"'{entry}': no key after =")
+        for fn in FUNCTIONS if name == "all" else (name,):
+            if fn in on.values():
+                err("097", f"{fn}: named twice")
+            cascade = prefix + (keys or FUNCTIONS[fn])
+            if cascade in on:
+                err("098", f"'{cascade}': both {on[cascade]} and {fn}")
+            on[cascade] = fn
+    for a in on:
+        for b in on:
+            if a != b and b.startswith(a):
+                err("098", f"'{a}' ({on[a]}) starts '{b}' ({on[b]}) -- a cascade is never the start of another")
+    for cascade, fn in on.items():
+        if cascade[0] in PAGE_KEYS:
+            err("099", f"'{cascade[0]}': a page key -- {fn} needs another ({fn}=<keys>)")
+        if cascade[0] in own:
+            err("099", f"'{cascade[0]}': the host's own key -- {fn} needs another ({fn}=<keys>)")
+    return on
+
+
+@dataclass(frozen=True)
+class Did:
+    """What a key did (Pane.do, Pane.undo): SAID, its line for the host --
+    "" when nothing was done; PDF, the file shown now -- None when it went
+    (trash: the host goes on without it); MADE, the files it wrote; GONE,
+    the ones no longer where they were."""
+
+    said: str
+    pdf: Path | None
+    made: tuple[Path, ...] = ()
+    gone: tuple[Path, ...] = ()
+
 
 class Pane:
     """A PDF's page on the left of the screen, fitted to what is printed on
@@ -1071,6 +1572,8 @@ class Pane:
         self.started = False
         self.shown_height = 0                 # the drawing on screen now: its height (0: none)
         self.first_ms = 0.0                   # the first picture's time, for -V
+        self.changes = Changes(s)             # what the functions changed, for undo; end() trashes the old versions
+        self.on: dict[str, str] = {}          # the functions on (embed): their keys -> the function; none until functions()
 
     @staticmethod
     def of(s: Settings = DEFAULTS) -> tuple[Pane | None, str]:
@@ -1118,11 +1621,154 @@ class Pane:
         if xp and yp and cols and rows:
             self.cell = (yp / rows, xp / cols)
 
-    def end(self) -> None:
-        """The screen as it was before start()."""
+    def end(self) -> list[str]:
+        """The screen as it was before start(); the old versions the
+        functions kept for undo to the Trash -- what to say, a line each."""
+        said = self.changes.end()
         if self.started:
             self.started = False
             self.put("\x1b[?1049l")
+        return said
+
+    def functions(self, spec: str, own: Sequence[str] = ()) -> None:
+        """The functions SPEC turns on, on its keys (embed) -- OWN the keys
+        the host reads itself. A host calls it once, before its first key."""
+        self.on = embed(spec, own)
+
+    def keys(self) -> str:
+        """The functions on, as a key line: `[o]verview [r]ename [T]rash ...`."""
+        def label(cascade: str, fn: str) -> str:
+            word = LABELS[fn]
+            return word.replace(cascade, f"[{cascade}]", 1) if len(cascade) == 1 and cascade in word else f"[{cascade}] {word}"
+        by_fn = {fn: c for c, fn in self.on.items()}
+        return " ".join(label(by_fn[fn], fn) for fn in FUNCTIONS if fn in by_fn)
+
+    def do(self, k: str, fd: int, put: Callable[[str], None]) -> Did | None:
+        """K, a function's key (functions) -- a cascade's first: its next
+        key read from FD, a hint said by PUT, Esc cancels -- done: what it
+        did; None when K is none of them. PUT draws a line from its start,
+        where the host shows a note: an edit line (rename, split, append,
+        prepend), a hint. The screen is drawn anew after it (the host's
+        column with it), but after print and trash; a refusal is said, and
+        nothing changes."""
+        typed = k
+        while typed not in self.on:
+            nxt = sorted(c for c in self.on if c.startswith(typed))
+            if not nxt:
+                if typed == k:
+                    return None
+                self.put("\a")
+                return Did("", self.pdf)
+            put(f"{typed} then: " + "  ".join(f"[{c[len(typed):]}] {LABELS[self.on[c]]}" for c in nxt) + "   (Esc: none)")
+            self.wait(fd)
+            k2 = read_key(fd)
+            if k2 == "\x1b":
+                return Did("", self.pdf)
+            typed += k2
+        if self.pdf is None:
+            return None
+        fn, pdf = self.on[typed], self.pdf
+        try:
+            if fn == "trash":
+                to_trash(self.s, pdf)
+                self.drawings.forget(pdf)
+                self.pdf = None
+                return Did(f"{pdf} -> the Trash", None, gone=(pdf,))
+            if fn == "print":
+                put("    > the print dialog is in Preview")
+                return Did(print_pdf(self.s, pdf), pdf)
+            did = {"rename": self._rename, "split": self._split, "append": self._append,
+                   "prepend": self._prepend, "reorder": self._reorder}[fn](fd, put, pdf)
+        except PdfError as e:
+            did = Did(f"refused: {e.text}", self.pdf)
+        if did.pdf is not None:
+            self.show(did.pdf, self.page)
+        return did
+
+    def _rename(self, fd: int, put: Callable[[str], None], pdf: Path) -> Did:
+        new = edit_line(fd, put, "rename to: ", pdf.name, path_choices)
+        if new is None or not new.strip() or new.strip() == pdf.name:
+            return Did("", pdf)
+        now = rename_pdf(pdf, new.strip())
+        self.changes.renamed(pdf, now)
+        self.drawings.renamed(pdf, now)
+        self.pdf = now
+        return Did(f"renamed: {now} -- u takes it back", now, made=(now,), gone=(pdf,))
+
+    def _split(self, fd: int, put: Callable[[str], None], pdf: Path) -> Did:
+        n = self.pages or page_count(self.s, pdf)
+        if not n:
+            err("070", f"{pdf}: qpdf cannot count its pages -- no PDF?")
+        text = edit_line(fd, put, "split before pages: ", str(self.page) if self.page >= 2 else "", lambda _t: ())
+        if text is None or not text.strip():
+            return Did("", pdf)
+        starts = split_starts(n, [text])
+        parts = split_pdf(self.s, pdf, starts, n)
+        try:
+            hidden = hide(pdf)
+        except PdfError:
+            for p in parts:
+                p.path.unlink(missing_ok=True)
+            raise
+        self.changes.add(Change(pdf, ((hidden, pdf),), tuple(p.path for p in parts), page=self.page))
+        self.drawings.forget(pdf)
+        part = next(p for p in parts if p.first <= self.page <= p.last)
+        self.page -= part.first - 1
+        before = f"page{'s' if len(starts) > 1 else ''} {', '.join(map(str, starts))}"
+        return Did(f"split before {before}: " + ", ".join(f"{p.path.name} ({p.count} page{'s' if p.count > 1 else ''})" for p in parts)
+                   + f" -- {pdf.name} to the Trash, u brings it back", part.path, made=tuple(p.path for p in parts), gone=(pdf,))
+
+    def _append(self, fd: int, put: Callable[[str], None], pdf: Path) -> Did:
+        return self._join(fd, put, pdf, False)
+
+    def _prepend(self, fd: int, put: Callable[[str], None], pdf: Path) -> Did:
+        return self._join(fd, put, pdf, True)
+
+    def _join(self, fd: int, put: Callable[[str], None], pdf: Path, before: bool) -> Did:
+        verb = "prepend" if before else "append"
+        text = edit_line(fd, put, f"{verb}: ", "", path_choices)
+        if text is None or not text.strip():
+            return Did("", pdf)
+        other = Path(os.path.expanduser(text.strip()))
+        j = join_pdf(self.s, pdf, [other], before)
+        try:
+            h = hide(other)
+        except PdfError:
+            os.replace(j.old, pdf)
+            raise
+        self.changes.add(Change(pdf, ((j.old, pdf), (h, other)), (pdf,), page=self.page))
+        self.changed(pdf)
+        if before:
+            self.page += j.added
+        return Did(f"{verb}ed {other.name}: {j.said} -- {other.name} to the Trash, u brings it back", pdf, gone=(other,))
+
+    def _reorder(self, fd: int, _put: Callable[[str], None], pdf: Path) -> Did:
+        overview(self, pdf, fd, self.changes)
+        return Did("", pdf)
+
+    def undo(self) -> Did | None:
+        """The newest change the functions made taken back, and its file
+        shown at the page it was on: what it did; None when there is none."""
+        if not self.changes.kept:
+            return None
+        c = self.changes.kept[-1]
+        try:
+            back = self.changes.undo()
+        except PdfError as e:
+            return Did(f"refused: {e.text}", self.pdf)
+        assert back is not None
+        for src, place in c.back:
+            if c.hidden:
+                self.drawings.forget(place)
+            else:
+                self.drawings.renamed(src, place)
+        for m in c.made:
+            self.drawings.forget(m)
+        if back == self.pdf:
+            self.changed(back)
+        self.show(back, c.page or self.page)
+        return Did("the last change taken back", back, made=tuple(p for _, p in c.back),
+                   gone=tuple(m for m in c.made if m not in [p for _, p in c.back]))
 
     def sharp(self) -> int:
         """The height to draw the page at for the zoom now: the screen's
@@ -1273,7 +1919,8 @@ class Pane:
 
 # --- 6. the viewer, the command line, main --------------------------------------
 
-VIEW_KEYS: Final = "[PgDn/PgUp] page  [+ - 0] zoom  [arrows] pan  [o]verview  [r]ename [T]rash [P]rint  [u]ndo  [q]uit > "
+VIEW_KEYS: Final = "[PgDn/PgUp] page  [+ - 0] zoom  [arrows] pan"     # then the functions' keys (Pane.keys), then VIEW_END
+VIEW_END: Final = "[u]ndo [q]uit > "
 OVERVIEW_KEYS: Final = "a move -- p9a5, p8b3, p9-11a5 -- then Enter; [PgDn/PgUp] more pages, [u]ndo, Enter or Esc back"
 
 
@@ -1375,12 +2022,18 @@ def overview(pane: Pane, pdf: Path, fd: int, changes: Changes) -> None:
         elif k in ("\x1b", "q") and not line:
             return
         elif k == "u" and not line:
-            back = changes.undo()
-            if back is None:
-                said = "nothing to take back"
+            last = changes.kept[-1] if changes.kept else None
+            if last is None or last.show != pdf or pdf not in last.made:
+                said = "nothing to take back here -- u in the viewer takes back the rest"
             else:
-                pane.changed(back)
-                said = "the last change taken back"
+                try:
+                    changes.undo()
+                    for _, place in last.back:
+                        pane.drawings.forget(place)
+                    pane.changed(pdf)
+                    said = "the last change taken back"
+                except PdfError as e:
+                    said = f"refused: {e.text}"
         elif k == PAGE_DOWN:
             top = min(max(0, n - 1), top + g.per_row * g.rows)
         elif k == PAGE_UP:
@@ -1480,15 +2133,20 @@ def view(s: Settings, pdf: Path, start_overview: bool = False) -> int:
     resized = [False]
     signal.signal(signal.SIGWINCH, lambda _n, _f: resized.__setitem__(0, True))
     phase(f"viewing {pdf}")
-    changes = Changes(s)
+    pane.functions("all", ("q", "u", "\x04"))
     said: list[str] = []
+    col = pane.column(sys.stderr)
+    note_row = [6]                               # the row under the keys where a note and an edit line go
+
+    def put(text: str) -> None:
+        col.write(f"\x1b[{note_row[0]};{pane.at.x0}H\x1b[K" + text.replace("\n", "\n\x1b[K"))
+        sys.stderr.flush()
     try:
         tty.setcbreak(fd, termios.TCSANOW)
         pane.show(pdf)
         if start_overview:
-            overview(pane, pdf, fd, changes)
+            overview(pane, pdf, fd, pane.changes)
             pane.show(pdf, pane.page)
-        col = pane.column(sys.stderr)
         shown: tuple[int, float, int] = (-1, -1.0, -1)
         note = ""                                # what the last key did, under the keys
         while True:
@@ -1498,7 +2156,9 @@ def view(s: Settings, pdf: Path, start_overview: bool = False) -> int:
                 col.write(f"\x1b[1;{pane.at.x0}H\x1b[K{pdf.name}\n\x1b[K"
                           f"page {pane.page}/{pane.pages or '?'}   zoom {pane.z:.1f}x\n\x1b[K"
                           + (f"    > first picture {pane.first_ms:.0f} ms" if OUT.vrb else "") + "\n\x1b[K"
-                          + (f"\x1b[6;{pane.at.x0}H\x1b[K{note}\x1b[4;{pane.at.x0}H\x1b[K" if note else "") + VIEW_KEYS)
+                          + VIEW_KEYS + "\n\x1b[K" + pane.keys() + "\n\x1b[K" + VIEW_END)
+                note_row[0] = pane.at.row + 2
+                col.write(f"\x1b7\x1b[{note_row[0]};{pane.at.x0}H\x1b[K{note}\x1b8")
                 sys.stderr.flush()
             ready = select.select([fd, pane.drawings.wake_r], [], [], 0.5)[0]
             if resized[0]:
@@ -1512,63 +2172,20 @@ def view(s: Settings, pdf: Path, start_overview: bool = False) -> int:
             k = read_key(fd)
             if k in ("q", "\x04"):
                 return 0
-            if k == "o":
-                overview(pane, pdf, fd, changes)
-                pane.show(pdf, pane.page)
-                shown = (-1, -1.0, -1)
-            elif k == "u":
-                try:
-                    back = changes.undo()
-                except PdfError as e:
-                    back, note = None, f"refused: {e.text}"
-                if back is None:
+            did = pane.undo() if k == "u" else pane.do(k, fd, put)
+            if did is None:
+                if k == "u" or not pane.act(k):
                     sys.stderr.write("\a")
-                else:
-                    if back != pdf:              # a rename taken back
-                        pane.drawings.renamed(pdf, back)
-                        pdf = back
-                    pane.changed(pdf)
-                    pane.show(pdf, pane.page)
-                    note = "the last change taken back"
-                shown = (-1, -1.0, -1)
-            elif k == "r":
-                row = f"\x1b[6;{pane.at.x0}H\x1b[K"
-
-                def put(text: str) -> None:
-                    col.write(row + text.replace("\n", "\n\x1b[K"))
                     sys.stderr.flush()
-                new = edit_line(fd, put, "rename to: ", pdf.name, path_choices)
-                note = ""
-                if new is not None and new.strip() and new.strip() != pdf.name:
-                    try:
-                        now = rename_pdf(pdf, new.strip())
-                        changes.renamed(pdf, now)
-                        pane.drawings.renamed(pdf, now)
-                        pane.pdf = pdf = now
-                        note = f"renamed: {now} -- u takes it back"
-                    except PdfError as e:
-                        note = f"refused: {e.text}"
-                pane.show(pdf, pane.page)
-                shown = (-1, -1.0, -1)
-            elif k == "T":
-                to_trash(s, pdf)
-                said.append(f"{pdf} -> the Trash")
+                continue
+            if did.pdf is None:
+                said.append(did.said)
                 return 0
-            elif k == "P":
-                col.write(f"\x1b[6;{pane.at.x0}H\x1b[K    > the print dialog is in Preview")
-                sys.stderr.flush()
-                try:
-                    note = print_pdf(s, pdf)
-                except PdfError as e:
-                    note = f"refused: {e.text}"
-                shown = (-1, -1.0, -1)
-            elif not pane.act(k):
-                sys.stderr.write("\a")
-                sys.stderr.flush()
+            pdf, note = did.pdf, did.said
+            shown = (-1, -1.0, -1)
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
-        said = changes.end() + said
-        pane.end()
+        said = pane.end() + said
         for x in said:
             print(x, file=sys.stderr, flush=True)
 
@@ -1578,6 +2195,10 @@ usage: {SCRIPT_NAME} [OPTIONS] <FILE>                    view its pages
        {SCRIPT_NAME} [OPTIONS] pages <FILE>              every page small: reorder them
        {SCRIPT_NAME} [OPTIONS] reorder <MOVE>.. <FILE>   p9a5: page 9 after page 5; p8b3: 8
                                                    before 3; p9-11a5: pages 9 to 11
+       {SCRIPT_NAME} [OPTIONS] split <FILE> <PAGE>..     a new file starting at each PAGE:
+                                                   x.pdf of 9 pages, 4: x p1-3.pdf, x p4-9.pdf
+       {SCRIPT_NAME} [OPTIONS] append <FILE> <OTHER>..   OTHER's pages after FILE's
+       {SCRIPT_NAME} [OPTIONS] prepend <FILE> <OTHER>..  OTHER's pages before FILE's
        {SCRIPT_NAME} [OPTIONS] rename <FILE> <NEW>       a bare NEW stays in its folder, keeps its .pdf
        {SCRIPT_NAME} [OPTIONS] trash <FILE>..            to the Trash
        {SCRIPT_NAME} [OPTIONS] print <FILE>              its print dialog (Preview's)
@@ -1603,9 +2224,12 @@ VIEWER KEYS  PageDown PageUp  the next / previous page (Fn+Down, Fn+Up)
              o                the overview: every page small, its number under it;
                               a move typed, then Enter (Enter alone or Esc: back)
              r                rename (an edit line; Tab completes, Tab-Tab lists)
+             s                split: before the pages typed (the one shown offered)
+             a p              append, prepend: another file's pages (an edit line)
              T                to the Trash, and the viewer ends
              P                its print dialog (Preview's), PRINT_TIMEOUT
-             u                take back the last change -- a reorder, a rename
+             u                take back the last change -- a reorder, a rename,
+                              a split, an append or prepend
              q                quit
   The first picture of a page is a quick blurry one only while the sharp one
   is not ready; the pages beside it are drawn behind the one shown. Inside
@@ -1615,6 +2239,9 @@ VIEWER KEYS  PageDown PageUp  the next / previous page (Fn+Down, Fn+Up)
 OPTIONS  -Q quiet  -V verbose (the first picture's time)  -D debug
          --config <FILE>  -h help
 ADMIN    --create-config [<FILE>]  --version  --run-tests [<FILTER>]
+         --install [go]   {SEAMS.apps}/{APP_NAME}: a PDF opened with it shows in an
+                          iTerm2 window; without go only what it would do; go: as root
+         --default | --no-default   as you: PDFs open with the app / Preview again
 
 CONFIG  KEY="value" lines, read and never run -- the first found of
   $MY_PDF_CONFIG, --config <FILE>, $CONFIG_SEARCH_DIR/{SCRIPT_NAME}.conf (or
@@ -1625,10 +2252,13 @@ CONFIG  KEY="value" lines, read and never run -- the first found of
 
 AS A MODULE  another tool loads this file and embeds its Pane (API {API}): the
   page beside its own text, the page keys with it -- my-docs' sort does.
+  Pane.functions(SPEC) turns the viewer's functions on, on keys the host
+  picks (`e-split,append`: e s, e a); Pane.do(KEY) runs one, Pane.undo()
+  takes the last back, each answers a Did; Pane.end() trashes the old versions.
 
 EXIT  0 done; 2 an error -- one line, ERROR <code>; 130 Ctrl-C; 70 a bug --
       one line, the trace in a file
-NEEDS mutool (brew mupdf-tools), qpdf"""
+NEEDS mutool (brew mupdf-tools), qpdf; the app: iTerm2"""
 
 
 def build_id() -> str:
@@ -1673,13 +2303,14 @@ def create_config(target: str | None) -> int:
     return 0
 
 
-VERBS: Final = ("pages", "reorder", "rename", "trash", "print", "diag")
+VERBS: Final = ("pages", "reorder", "split", "append", "prepend", "rename", "trash", "print", "diag")
+PDF_WORDS: Final = ("append", "prepend", "trash")   # after these, every word Tab offers is a PDF
 DIAG_BLOCKS: Final = ("complete",)
 
 
 @dataclass
 class Cli:
-    command: str = "help"               # view, diag, help, version, tests, create-config
+    command: str = "help"               # view, a verb, help, version, tests, create-config, install, default
     words: list[str] = field(default_factory=lambda: [])
     config: str | None = None
     quiet: bool = False
@@ -1725,6 +2356,14 @@ def parse_cli(argv: Sequence[str]) -> Cli:
             c.command = "create-config"
             c.words = [val] if eq else list(it)[:1]
             return c
+        elif a == "--install":
+            c.command, c.words = "install", list(it)
+            if c.words not in ([], ["go"]):
+                err("044", f"--install takes only go, not {' '.join(c.words)!r} ({SCRIPT_NAME} --help)")
+            return c
+        elif a in ("--default", "--no-default"):
+            c.command, c.words = "default", ["on" if a == "--default" else "off"]
+            return c
         else:
             verb = a.lstrip("-")
             hint = f" -- you mean `{SCRIPT_NAME} {verb}`" if verb in VERBS else f" ({SCRIPT_NAME} --help)"
@@ -1743,11 +2382,21 @@ def parse_cli(argv: Sequence[str]) -> Cli:
 
 def complete(words: Sequence[str]) -> list[str]:
     """What Tab offers after `my-pdf` and WORDS -- the last one the one typed:
-    options after a dash, else PDF files, folders and the verbs."""
+    options after a dash; go after --install; the verbs after a FILE given
+    first; else PDF files and folders where a FILE goes -- first, right
+    after a verb, any word after append, prepend, trash -- and, as the first
+    word, the verbs."""
     cur = words[-1] if words else ""
     if cur.startswith("-"):
-        return [o for o in ("-Q", "-V", "-D", "--config", "--help", "--version", "--create-config", "--run-tests") if o.startswith(cur)]
-    if len(words) > 1:
+        return [o for o in ("-Q", "-V", "-D", "--config", "--help", "--version", "--create-config", "--run-tests",
+                            "--install", "--default", "--no-default") if o.startswith(cur)]
+    if list(words[-2:-1]) == ["--install"]:
+        return ["go"] if "go".startswith(cur) else []
+    verbs = [v for v in VERBS if v.startswith(cur) and v != "diag"]
+    if len(words) == 2 and words[0] not in VERBS:           # the FILE first: its verb next
+        return verbs
+    after_verb = len(words) == 2 and words[0] != "diag"
+    if len(words) > 1 and not after_verb and not any(w in PDF_WORDS for w in words[:-1]):
         return []
     head, _, part = cur.rpartition("/")
     base = os.path.expanduser(head) if head else "."
@@ -1764,7 +2413,7 @@ def complete(words: Sequence[str]) -> list[str]:
             got.append(shown + "/")
         elif n.lower().endswith(".pdf"):
             got.append(shown)
-    return got + [v for v in VERBS if v.startswith(cur)]
+    return got + [v for v in VERBS if v.startswith(cur) and len(words) <= 1]
 
 
 ZSH_COMPLETION: Final = f'''\
@@ -1845,10 +2494,18 @@ def run(argv: Sequence[str]) -> int:
                 OUT.result(x)
             return 0
         err("043", f"diag needs a block: {', '.join(DIAG_BLOCKS)} ({SCRIPT_NAME} --help)")
+    if c.command == "install":           # before install_completion: root's ~/.zshrc stays untouched
+        return cmd_install(load_settings(c.config), c.words == ["go"])
+    if c.command == "default":
+        return cmd_default(c.words == ["on"])
     install_completion(Path.home())
     s = load_settings(c.config)
     if c.command == "reorder":
         return cmd_reorder(s, c.words)
+    if c.command == "split":
+        return cmd_split(s, c.words)
+    if c.command in ("append", "prepend"):
+        return cmd_join(s, c.words, c.command == "prepend")
     if c.command == "rename":
         return cmd_rename(c.words)
     if c.command == "trash":
@@ -2405,6 +3062,8 @@ def t_cli(t: T) -> None:
     t.check(rc == 2 and "you mean `my-pdf diag`" in errs, errs)
     rc, _, errs = t.run(["a.pdf", "b.pdf"])
     t.check(rc == 2 and "ERROR 042" in errs, errs)
+    rc, _, errs = t.run(["--install", "now"])
+    t.check(rc == 2 and "ERROR 044" in errs, f"--install now: {errs!r}")
     home = os.environ.get("HOME", "")
     os.environ["HOME"] = str(t.dir)          # its completion goes into the test's folder
     try:
@@ -2416,7 +3075,9 @@ def t_cli(t: T) -> None:
 
 def t_complete(t: T) -> None:
     """Tab after my-pdf: PDF files and folders (a folder with its /), the
-    verbs; options after a dash -- from the tool itself."""
+    verbs; options after a dash -- from the tool itself; go after
+    --install; the verbs after a FILE given first; a FILE right after a
+    verb and at any word of append, none after rename's new name."""
     (t.dir / "a.pdf").write_bytes(b"%PDF")
     (t.dir / "b.txt").write_text("x", encoding="utf-8")
     (t.dir / "sub").mkdir()
@@ -2424,10 +3085,17 @@ def t_complete(t: T) -> None:
     os.chdir(t.dir)
     try:
         got = complete([""])
+        append = complete(["append", "x.pdf", "y.pdf", ""])
+        rename = complete(["rename", ""])
+        renamed = complete(["rename", "x.pdf", ""])
     finally:
         os.chdir(here)
     t.check("a.pdf" in got and "sub/" in got and "b.txt" not in got and "diag" in got, f"{got}")
     t.check(complete(["--ver"]) == ["--version"], f"{complete(['--ver'])}")
+    t.check(complete(["--install", ""]) == ["go"] and complete(["--inst"]) == ["--install"], f"{complete(['--install', ''])}")
+    t.check(complete(["x.pdf", ""]) == [v for v in VERBS if v != "diag"] and complete(["x.pdf", "sp"]) == ["split"],
+            f"{complete(['x.pdf', ''])}")
+    t.check("a.pdf" in append and "a.pdf" in rename and renamed == [], f"{append} {rename} {renamed}")
 
 
 def _stub_qpdf(t: T, pages: int = 12, fail: bool = False) -> Settings:
@@ -2758,10 +3426,334 @@ def t_edit_line(t: T) -> None:
         t.check(common_start(words) == want, f"common_start{words}: {common_start(words)!r}, not {want!r}")
 
 
+def _code(f: Callable[[], object]) -> str:
+    """F's ERROR code -- "none" when it raised none."""
+    try:
+        f()
+    except PdfError as e:
+        return e.code
+    return "none"
+
+
+def _said(f: Callable[[], object]) -> str:
+    """What F printed on stdout."""
+    import contextlib
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        f()
+    return buf.getvalue()
+
+
+def _in_home(t: T, argv: Sequence[str]) -> tuple[int, str, str]:
+    """t.run with HOME the test's folder: the completion goes there."""
+    home = os.environ.get("HOME", "")
+    os.environ["HOME"] = str(t.dir)
+    try:
+        return t.run(argv)
+    finally:
+        os.environ["HOME"] = home
+
+
+def t_split(t: T) -> None:
+    """split: the pages a part starts at -- `4 7`, `4,7`, once each, from 2
+    to the last -- each part `<name> p1-3.pdf` beside the file (`p9.pdf` for
+    one page), the file as it was; a part's name taken, or qpdf failing: an
+    ERROR, and no part is left."""
+    t.check(split_starts(12, ["7 4", "4,7"]) == [4, 7], f"{split_starts(12, ['7 4', '4,7'])}")
+    for n, words, code in ((12, ["1"], "090"), (12, ["13"], "090"), (12, ["x"], "089"), (12, [""], "091"), (1, ["2"], "090")):
+        t.check(_code(lambda: split_starts(n, words)) == code, f"{n} {words}: {_code(lambda: split_starts(n, words))}, not {code}")
+    s = _stub_qpdf(t, pages=9)
+    pdf = t.dir / "x.pdf"
+    pdf.write_bytes(b"OLD")
+    parts = split_pdf(s, pdf, [4, 9], 9)
+    names = [(p.path.name, p.path.read_bytes()) for p in parts]
+    t.check(names == [("x p1-3.pdf", b"NEW 1-3"), ("x p4-8.pdf", b"NEW 4-8"), ("x p9.pdf", b"NEW 9")]
+            and pdf.read_bytes() == b"OLD" and not leftovers(pdf), f"{names}")
+    for p in parts[1:]:
+        p.path.unlink()
+    t.check(_code(lambda: split_pdf(s, pdf, [4, 9], 9)) == "092" and sorted(x.name for x in t.dir.glob("x *")) == ["x p1-3.pdf"],
+            f"a part's name taken: {sorted(x.name for x in t.dir.glob('x *'))}")
+    parts[0].path.unlink()
+    second = t.dir / "qpdf-second"                 # the first part made, the second failing: the first is gone again
+    second.write_text(f'#!/bin/sh\ncase "$*" in *" 4-9 --"*) printf PART > "$6"; exit 2;; esac\nexec {s.qpdf!r} "$@"\n',
+                      encoding="utf-8")
+    second.chmod(0o755)
+    bad = dataclasses.replace(s, qpdf=str(second))
+    t.check(_code(lambda: split_pdf(bad, pdf, [4], 9)) == "064" and not list(t.dir.glob("x *")) and not leftovers(pdf),
+            f"qpdf failing at the second part: {list(t.dir.glob('x *'))} {leftovers(pdf)}")
+
+
+def t_split_cli(t: T) -> None:
+    """`split FILE PAGE..` and `FILE split PAGE..`: the parts beside it, the
+    file to the Trash, one line naming them; no page: an ERROR, nothing changes."""
+    s = _stub_qpdf(t, pages=9)
+    conf = t.dir / "c.conf"
+    conf.write_text(f'QPDF="{s.qpdf}"\nTRASH="{s.trash}"\n', encoding="utf-8")
+    pdf = t.dir / "x.pdf"
+    for argv in (["split", str(pdf), "4"], [str(pdf), "split", "4"]):
+        pdf.write_bytes(b"OLD")
+        rc, out, errs = _in_home(t, ["--config", str(conf), *argv])
+        a, b = t.dir / "x p1-3.pdf", t.dir / "x p4-9.pdf"
+        t.check(rc == 0 and out == f"{pdf} -> {a}, {b}  (pages 1-3, 4-9; the file to the Trash)\n" and not pdf.exists()
+                and (t.dir / "Trashed" / "x.pdf").read_bytes() == b"OLD" and b.read_bytes() == b"NEW 4-9",
+                f"{argv}: rc {rc} {out!r} {errs!r}")
+        a.unlink()
+        b.unlink()
+    pdf.write_bytes(b"OLD")
+    rc, _, errs = _in_home(t, ["--config", str(conf), "split", str(pdf)])
+    t.check(rc == 2 and "ERROR 091" in errs and pdf.read_bytes() == b"OLD", f"no page: {errs!r}")
+
+
+def t_join_cli(t: T) -> None:
+    """append and prepend: OTHER's pages after (before) FILE's, in the order
+    named -- qpdf's --pages say so; FILE's old version and each OTHER to the
+    Trash, one line with the counts. FILE itself, an OTHER twice, none: an
+    ERROR, nothing changes."""
+    s = _stub_qpdf(t, pages=3)
+    conf = t.dir / "c.conf"
+    conf.write_text(f'QPDF="{s.qpdf}"\nTRASH="{s.trash}"\n', encoding="utf-8")
+    a, b, c = (t.dir / f"{n}.pdf" for n in "abc")
+    for verb, pages in (("append", f"{a} 1-z {b} 1-z {c} 1-z"), ("prepend", f"{b} 1-z {c} 1-z {a} 1-z")):
+        for f in (a, b, c):
+            f.write_bytes(f.name.encode())
+        rc, out, errs = _in_home(t, ["--config", str(conf), verb, str(a), str(b), str(c)])
+        calls = (t.dir / "qpdf.calls").read_text(encoding="utf-8").splitlines()
+        where = "after" if verb == "append" else "before"
+        t.check(rc == 0 and out == f"{a} -> {a}  (b.pdf's 3, c.pdf's 3 page(s) {where} its 3, 9 in all; "
+                                   f"b.pdf, c.pdf and the version before to the Trash)\n"
+                and f"--pages {pages} --" in calls[-1] and a.read_bytes().startswith(b"NEW") and not b.exists() and not c.exists()
+                and not leftovers(a) and (t.dir / "Trashed" / ".a.pdf.my-pdf-old-1").read_bytes() == b"a.pdf",
+                f"{verb}: rc {rc} {out!r} {errs!r} {calls[-1]!r}")
+        (t.dir / "Trashed" / ".a.pdf.my-pdf-old-1").unlink()
+    for f in (a, b):
+        f.write_bytes(f.name.encode())
+    for argv, code in (([str(a), str(a)], "094"), ([str(a), str(b), str(b)], "095"), ([str(a)], "096")):
+        rc, _, errs = _in_home(t, ["--config", str(conf), "append", *argv])
+        t.check(rc == 2 and f"ERROR {code}" in errs and a.read_bytes() == b"a.pdf" and b.exists(), f"{argv}: {errs!r}")
+
+
+def t_embed_spec(t: T) -> None:
+    """embed's SPEC: `all` each function on its viewer key, a prefix for all,
+    a key each; "" none; a function unknown or twice, `all=`, no key, a
+    cascade twice or the start of another, a page key, the host's own key:
+    each an ERROR. Pane.keys says them, the key in the word where it is one."""
+    t.check(embed("all") == {v: k for k, v in FUNCTIONS.items()} and embed("") == {}, f"{embed('all')}")
+    t.check(embed("e-split,append") == {"es": "split", "ea": "append"}, f"{embed('e-split,append')}")
+    t.check(embed("split=es,trash=eT") == {"es": "split", "eT": "trash"}, f"{embed('split=es,trash=eT')}")
+    for spec, own, code in (("nope", (), "097"), ("all=x", (), "097"), ("split=", (), "097"), ("split,split", (), "097"),
+                            ("split=e,append=ea", (), "098"), ("split=x,append=x", (), "098"), ("split=+", (), "099"),
+                            ("all", ("s",), "099")):
+        t.check(_code(lambda: embed(spec, own)) == code, f"{spec!r} {own}: {_code(lambda: embed(spec, own))}, not {code}")
+    pane = Pane(DEFAULTS)
+    pane.functions("all", ("q", "u"))
+    keys = pane.keys()
+    pane.functions("e-split,append")
+    t.check(keys == "[o]verview [r]ename [T]rash [s]plit here [a]ppend [p]repend [P]rint"
+            and pane.keys() == "[es] split here [ea] append", f"{keys!r} {pane.keys()!r}")
+
+
+def t_pane_do(t: T) -> None:
+    """A host's keys through Pane.do: s splits before the page typed (the
+    one shown offered) and shows the part it is in, at its own number; a
+    then a file's name appends it; u takes each back, newest first -- the
+    files as they were, nothing left beside them; a cascade's first key
+    waits for its next; a key no function has: None."""
+    st = _stub_mutool(t)
+    s = dataclasses.replace(_stub_qpdf(t, pages=9), mutool=st.mutool)
+    pdf, other = t.dir / "x.pdf", t.dir / "o.pdf"
+    pdf.write_bytes(b"FIRST")
+    other.write_bytes(b"OTHER")
+    pane = _pane(s)
+    pane.functions("all", ("q", "u"))
+    r, w = os.pipe()
+    got: list[str] = []
+    try:
+        def body(_cap: io.StringIO) -> None:
+            pane.show(pdf, 5)
+            os.write(w, b"\r")
+            d = pane.do("s", r, lambda _x: None)
+            got.append(f"{d.said if d else None} | {pane.pdf.name if pane.pdf else None} p{pane.page}")
+            u = pane.undo()
+            got.append(f"{u.said if u else None} | {pane.pdf.name if pane.pdf else None} p{pane.page}")
+            os.write(w, str(other).encode() + b"\r")
+            d = pane.do("a", r, lambda _x: None)
+            got.append(f"{d.said if d else None} | {pdf.read_bytes()!r} {other.exists()}")
+            u = pane.undo()
+            got.append(f"{u.said if u else None} | {pdf.read_bytes()!r} {other.read_bytes()!r}")
+            pane.functions("e-split")
+            os.write(w, b"s\x1b")
+            d = pane.do("e", r, lambda _x: None)
+            got.append(f"{d.said if d else None!r}")
+            got.append(f"{pane.do('x', r, lambda _x: None)}")
+            got.append(f"{pane.end()}")
+        _screen(body)
+    finally:
+        os.close(r)
+        os.close(w)
+    want = [f"split before page 5: x p1-4.pdf (4 pages), x p5-9.pdf (5 pages) -- x.pdf to the Trash, u brings it back | x p5-9.pdf p1",
+            "the last change taken back | x.pdf p5",
+            "appended o.pdf: o.pdf's 9 page(s) after its 9, 18 in all -- o.pdf to the Trash, u brings it back | b'NEW 1-z' False",
+            "the last change taken back | b'FIRST' b'OTHER'",
+            "''", "None", "[]"]
+    t.check(got == want, f"{got}")
+    t.check(not list(t.dir.glob("x p*")) and not leftovers(pdf) and not leftovers(other),
+            f"nothing left: {list(t.dir.glob('x p*'))} {leftovers(pdf)} {leftovers(other)}")
+
+
+def _stub_app(t: T) -> AppBuild:
+    """SEAMS' apps folder in t.dir, its osacompile a stand-in that makes an
+    applet as osacompile's (Info.plist, droplet.icns, Assets.car, the
+    script), its codesign one failing while t.dir/codesign.fail is there;
+    the app it builds: this my-pdf's, its icon t.dir/src/my-pdf.icns."""
+    (t.dir / "Applications").mkdir()
+    osa = t.dir / "osacompile"
+    osa.write_text("""#!/usr/bin/env python3 -I
+import sys, plistlib, pathlib, shutil
+new, src = pathlib.Path(sys.argv[2]), sys.argv[3]
+if new.suffix != ".app":                  # as osacompile: a compiled script, no bundle
+    new.write_bytes(b"SCPT")
+    sys.exit(0)
+res = new / "Contents" / "Resources"
+res.mkdir(parents=True)
+plistlib.dump({"CFBundleIdentifier": "droplet", "CFBundleIconFile": "droplet", "CFBundleIconName": "droplet"},
+              open(new / "Contents" / "Info.plist", "wb"))
+for n in ("droplet.icns", "Assets.car"):
+    (res / n).write_bytes(b"x")
+shutil.copyfile(src, res / "script.applescript")
+""", encoding="utf-8")
+    osa.chmod(0o755)
+    cs = t.dir / "codesign"
+    cs.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {str(t.dir / 'codesign.calls')!r}\n"
+                  f"[ -f {str(t.dir / 'codesign.fail')!r} ] && {{ echo refused >&2; exit 1; }}\nexit 0\n", encoding="utf-8")
+    cs.chmod(0o755)
+    SEAMS.apps, SEAMS.osacompile, SEAMS.codesign = str(t.dir / "Applications"), str(osa), str(cs)
+    (t.dir / "src").mkdir()
+    (t.dir / "src" / ICNS).write_bytes(b"ICON")
+    return app_build(t.dir / "src")
+
+
+def t_install(t: T) -> None:
+    """--install: the app's icon beside my-pdf or in ../lib, as my-rollout
+    deploys it (its modules in ../lib/my-pdf), none an ERROR;
+    the build id changes with the icon. Not there: said, and without go
+    nothing is made; go as not root: an ERROR naming sudo; as root the app
+    built -- osacompile's, my-pdf's keys in its Info.plist, its own icon,
+    signed -- nothing left beside it; again: in place; a newer build
+    replaces it, the old one to the Trash; codesign failing: an ERROR, the
+    app there untouched, nothing half-built left."""
+    import plistlib
+    old = SEAMS.apps, SEAMS.osacompile, SEAMS.codesign, SEAMS.geteuid
+    s = _stub_qpdf(t)
+    try:
+        want = _stub_app(t)
+        (t.dir / "bin").mkdir()
+        (t.dir / "lib" / SCRIPT_NAME).mkdir(parents=True)
+        (t.dir / "lib" / SCRIPT_NAME / ICNS).write_bytes(b"ICON2")      # a module's place, not a file part's
+        t.check(_code(lambda: app_build(t.dir / "bin")) == "106", "no icon: an ERROR")
+        (t.dir / "lib" / ICNS).write_bytes(b"ICON2")                    # `++my-pdf + my_term.py my-pdf.icns`
+        t.check(app_build(t.dir / "bin").icns == t.dir / "lib" / ICNS and app_build(t.dir / "bin").build != want.build,
+                f"../lib's icon, another build: {app_build(t.dir / 'bin')}")
+        app = t.dir / "Applications" / APP_NAME
+        out = _said(lambda: cmd_install(s, False, want))
+        t.check("not installed" in out and "would install it" in out and f"build {want.build}" in out and not app.exists(), out)
+        SEAMS.geteuid = lambda: 501
+        t.check(_code(lambda: cmd_install(s, True, want)) == "101" and not app.exists(), "go, not root: 101")
+        SEAMS.geteuid = lambda: 0
+        out = _said(lambda: cmd_install(s, True, want))
+        res = app / "Contents" / "Resources"
+        with (app / "Contents" / "Info.plist").open("rb") as f:
+            keys = plistlib.load(f)
+        t.check(f"installed {app} (build {want.build}) --" in out and keys.get("MyPdfBuild") == want.build
+                and keys.get("CFBundleIdentifier") == APP_ID and "CFBundleIconName" not in keys
+                and keys.get("CFBundleIconFile") == SCRIPT_NAME and keys.get("CFBundleDocumentTypes") == _APP_KEYS["CFBundleDocumentTypes"]
+                and (res / ICNS).read_bytes() == b"ICON" and not (res / "droplet.icns").exists() and not (res / "Assets.car").exists()
+                and f'property myPdf : "{want.mypdf}"' in (res / "script.applescript").read_text(encoding="utf-8")
+                and sorted(x.name for x in (t.dir / "Applications").iterdir()) == [APP_NAME], f"{out!r} {keys}")
+        t.check("in place -- nothing to do" in _said(lambda: cmd_install(s, True, want)), "again: in place")
+        newer = app_build(t.dir / "bin")
+        out = _said(lambda: cmd_install(s, True, newer))
+        t.check("the one it replaced to the Trash" in out and installed_build(app) == newer.build
+                and (t.dir / "Trashed" / f".{APP_NAME}.my-pdf-old-1").is_dir(), out)
+        (t.dir / "codesign.fail").write_bytes(b"")
+        t.check(_code(lambda: cmd_install(s, True, want)) == "103" and installed_build(app) == newer.build
+                and sorted(x.name for x in (t.dir / "Applications").iterdir()) == [APP_NAME], "codesign failing: 103, nothing changed")
+    finally:
+        SEAMS.apps, SEAMS.osacompile, SEAMS.codesign, SEAMS.geteuid = old
+
+
+def t_app_real(t: T) -> None:
+    """`--install go` with the real osacompile and codesign, into t.dir: the
+    app built, signed, in place, nothing beside it -- on a Mac without iTerm2
+    too (ada: ERROR 102 `Can't get application id "com.googlecode.iterm2"`,
+    then ERROR 103 `Not a directory`: osacompile makes a bundle only for a
+    name ending .app). No osacompile (not a Mac): skipped."""
+    if not os.access(SEAMS.osacompile, os.X_OK):
+        return
+    old = SEAMS.apps, SEAMS.geteuid
+    s = _stub_qpdf(t)
+    try:
+        SEAMS.apps, SEAMS.geteuid = str(t.dir / "Applications"), lambda: 0
+        (t.dir / "Applications").mkdir()
+        (t.dir / ICNS).write_bytes(b"ICON")
+        want = app_build(t.dir)
+        out = _said(lambda: cmd_install(s, True, want))
+        app = t.dir / "Applications" / APP_NAME
+        v = subprocess.run([SEAMS.codesign, "--verify", str(app)], capture_output=True, text=True, timeout=60)
+        t.check(f"installed {app}" in out and installed_build(app) == want.build and (app / "Contents" / "MacOS").is_dir()
+                and v.returncode == 0 and sorted(x.name for x in (t.dir / "Applications").iterdir()) == [APP_NAME],
+                f"{out!r} codesign --verify [rc {v.returncode}] {v.stderr.strip()[:200]}")
+        t.check("in place -- nothing to do" in _said(lambda: cmd_install(s, True, want)), "again: in place")
+    finally:
+        SEAMS.apps, SEAMS.geteuid = old
+
+
+def t_default(t: T) -> None:
+    """--default and --no-default through stand-ins for LaunchServices -- the
+    user's real default is never touched: as root an ERROR; --no-default
+    while another app opens PDFs changes nothing; the app not installed an
+    ERROR; else lsregister, then the app opens PDFs -- one line, before ->
+    now; again: already; --no-default: Preview again; LaunchServices
+    refusing: an ERROR naming its status."""
+    old = SEAMS.apps, SEAMS.lsregister, SEAMS.geteuid, SEAMS.ls_get, SEAMS.ls_set
+    handler = [PREVIEW_ID]
+    status = [0]
+    sets: list[str] = []
+
+    def ls_set(_kind: str, app_id: str) -> int:
+        sets.append(app_id)
+        if not status[0]:
+            handler[0] = app_id
+        return status[0]
+    reg = t.dir / "lsregister"
+    reg.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {str(t.dir / 'lsregister.calls')!r}\n", encoding="utf-8")
+    reg.chmod(0o755)
+    try:
+        SEAMS.apps, SEAMS.lsregister = str(t.dir / "Applications"), str(reg)
+        SEAMS.ls_get, SEAMS.ls_set = (lambda _kind: handler[0]), ls_set
+        SEAMS.geteuid = lambda: 0
+        t.check(_code(lambda: cmd_default(True)) == "107" and not sets, "as root: 107")
+        SEAMS.geteuid = lambda: 501
+        t.check(_said(lambda: cmd_default(False)) == f"PDFs ({PDF_TYPE}): {PREVIEW_ID} -- not my-pdf, nothing changed\n" and not sets,
+                "--no-default, Preview's: nothing")
+        t.check(_code(lambda: cmd_default(True)) == "104" and not sets, "not installed: 104")
+        app = t.dir / "Applications" / APP_NAME
+        app.mkdir(parents=True)
+        out = _said(lambda: cmd_default(True))
+        calls = (t.dir / "lsregister.calls").read_text(encoding="utf-8")
+        t.check(out == f"PDFs ({PDF_TYPE}): {PREVIEW_ID} -> {APP_ID}\n" and calls == f"-f {app}\n" and sets == [APP_ID], f"{out!r} {calls!r}")
+        t.check(_said(lambda: cmd_default(True)) == f"PDFs ({PDF_TYPE}): {APP_ID} already -- nothing changed\n" and len(sets) == 1, "again")
+        t.check(_said(lambda: cmd_default(False)) == f"PDFs ({PDF_TYPE}): {APP_ID} -> {PREVIEW_ID}\n", "--no-default")
+        status[0] = -54
+        t.check(_code(lambda: cmd_default(True)) == "105" and handler[0] == PREVIEW_ID, "refused: 105")
+    finally:
+        SEAMS.apps, SEAMS.lsregister, SEAMS.geteuid, SEAMS.ls_get, SEAMS.ls_set = old
+
+
 TESTS: Final = (t_ctrl_c_while_starting, t_no_my_term, t_column_beside_page, t_pnm_and_box, t_png_valid, t_draw_in_memory, t_page_keys,
                 t_picture_box_shape, t_column_kept, t_scroll_redraws, t_wait_draws_sharp, t_blurry_first_adaptive, t_embed_api, t_pane_why, t_config, t_cli, t_complete, t_moves, t_reorder_cli,
                 t_changes_undo, t_leftovers, t_grid, t_overview_moves, t_cli_verbs, t_forget_stale,
-                t_rename, t_trash_cli, t_print, t_changes_rename, t_edit_line)
+                t_rename, t_trash_cli, t_print, t_changes_rename, t_edit_line,
+                t_split, t_split_cli, t_join_cli, t_embed_spec, t_pane_do, t_install, t_app_real, t_default)
 
 
 def run_tests(name_filter: str) -> int:
