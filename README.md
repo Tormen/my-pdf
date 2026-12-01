@@ -29,8 +29,8 @@ working, as early as possible. Standalone, and as a module other tools embed
   picture to its cells: each is cut to their shape, white beyond the page.
 - **Reordering.** `o` in the viewer, or `my-pdf pages <FILE>`, shows every
   page small with its number under it, as large as lets them all fit
-  (PageDown/PageUp for more). A move is typed on the line at the bottom and
-  Enter does it: `p9a5` puts page 9 after page 5, `p8b3` page 8 right before
+  (PageDown/PageUp for more). A move is typed on the line at the bottom --
+  only that line changes while it is typed -- and Enter does it: `p9a5` puts page 9 after page 5, `p8b3` page 8 right before
   page 3, `p9-11a5` pages 9 to 11 after page 5. Several on one line name pages
   by the numbers shown when it was typed, so `p9a5 p8b3` is 1 2 8 3 4 5 9 6 7
   ... -- the numbers never shift mid-line. The overview is drawn again in the

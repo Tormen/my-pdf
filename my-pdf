@@ -1965,19 +1965,40 @@ class Pane:
         self.lay_out()
         self.put("\x1b[2J\x1b[H")
         self.at.row, self.at.col, self.at.scrolled = 1, 0, 0
-        t = time.time()
-        sharp = self.sharp()
-        self.drawings.want(pdf, page, BLURRY)
-        self.drawings.want(pdf, page, sharp)              # newest first: the sharp one starts at once
-        self.drawings.first(pdf, page, sharp, 60)
-        self.first_ms = (time.time() - t) * 1000
+        self._first()
         self.lay_out()                                    # the page's shape as drawn, while nothing is beside it
         self.draw()
         self.put(f"\x1b[1;{self.at.x0}H")
         self.at.row, self.at.col = 1, 0
-        for p in (page + 1, page - 1):
+        self._beside()
+
+    def turn(self, page: int) -> None:
+        """The PDF's PAGE drawn over the one shown, fitted again -- never a
+        clear: the page shown stays until the new one is in hand (a clear
+        left the screen black while mutool drew), the column where it is,
+        its text kept; the pages beside it asked for, behind."""
+        self.page, self.z, self.cx, self.cy = page, 1.0, 0.5, 0.5
+        self._first()
+        self.draw()
+        self._beside()
+
+    def _first(self) -> None:
+        """The page's first drawing in hand: the sharp one, or the quick
+        blurry one while the sharp one is not ready -- its time for -V."""
+        assert self.pdf is not None
+        t = time.time()
+        sharp = self.sharp()
+        self.drawings.want(self.pdf, self.page, BLURRY)
+        self.drawings.want(self.pdf, self.page, sharp)    # newest first: the sharp one starts at once
+        self.drawings.first(self.pdf, self.page, sharp, 60)
+        self.first_ms = (time.time() - t) * 1000
+
+    def _beside(self) -> None:
+        """The pages before and after the one shown drawn behind, sharp."""
+        assert self.pdf is not None
+        for p in (self.page + 1, self.page - 1):
             if p >= 1 and (not self.pages or p <= self.pages):
-                self.drawings.want(pdf, p, sharp)
+                self.drawings.want(self.pdf, p, self.sharp())
 
     def _count(self, pdf: Path) -> None:
         n = page_count(self.s, pdf)
@@ -2057,7 +2078,7 @@ class Pane:
             if to < 1 or (self.pages and to > self.pages):
                 self.put("\a")
                 return True
-            self.show(self.pdf, to)
+            self.turn(to)
             return True
         if k in PAGE_ARROWS:
             dx, dy = PAGE_ARROWS[k]
@@ -2155,9 +2176,14 @@ def overview(pane: Pane, pdf: Path, fd: int, changes: Changes) -> None:
     """`o` (or `my-pdf pages`): every page small with its number, as many as
     fit; a move typed and Enter does it -- the file written in the new
     order, the overview drawn again numbered anew, the old version kept for
-    `u`. Enter on an empty line, Esc or q goes back."""
+    `u`. Enter on an empty line, Esc or q goes back. The screen is cleared
+    only when what it shows changes (another set of pages, a new order, a
+    new size); a key rewrites the three text rows, a drawing that arrives
+    draws its own page -- nothing else is drawn again."""
     import select
     line, said, top = "", "", 0
+    layout: tuple[int, int, int, int] | None = None
+    drawn_at: dict[int, int] = {}                         # page -> the height of the drawing on screen
     while True:
         cols, rows, _, _ = SEAMS.screen_size()
         n = pane.pages or page_count(pane.s, pdf)
@@ -2165,25 +2191,30 @@ def overview(pane: Pane, pdf: Path, fd: int, changes: Changes) -> None:
         g = grid(n, cols, rows, pane.cell)
         thumb = max(60, round(g.h * pane.cell[0] * 2))
         shown = list(range(top + 1, min(n, top + g.per_row * g.rows) + 1))
-        for p in shown:
-            pane.drawings.want(pdf, p, thumb)
-        out = ["\x1b[2J\x1b[H"]
-        thumbs: list[tuple[int, int, Pixels]] = []
-        for i, p in enumerate(shown):
-            r, c = divmod(i, g.per_row)
-            y, x = 1 + r * (g.h + 1), 1 + c * (g.w + 2)
-            px = pane.drawings.best(pdf, p)
-            if px is not None:
-                thumbs.append((y, x, px))
-            label = str(p)
-            out.append(f"\x1b[{y + g.h};{x + max(0, (g.w - len(label)) // 2)}H{label}")
+        out: list[str] = []
+        if layout != (top, n, cols, rows):
+            layout, drawn_at = (top, n, cols, rows), {}
+            for p in shown:
+                pane.drawings.want(pdf, p, thumb)
+            out.append("\x1b[2J\x1b[H")
+            for i, p in enumerate(shown):
+                r, c = divmod(i, g.per_row)
+                y, x = 1 + r * (g.h + 1), 1 + c * (g.w + 2)
+                label = str(p)
+                out.append(f"\x1b[{y + g.h};{x + max(0, (g.w - len(label)) // 2)}H{label}")
         more = f"   (pages {shown[0]}-{shown[-1]} of {n})" if shown and len(shown) < n else ""
         for row, text in ((rows - 2, OVERVIEW_KEYS + more), (rows - 1, said), (rows, f"move> {line}")):
             out.append(f"\x1b[{row};1H\x1b[K" + text[:max(1, cols - 1)])     # never the last column
         pane.put("".join(out))
         aspect = g.w * pane.cell[1] / (g.h * pane.cell[0])
-        for y, x, px in thumbs:                           # over the text: the cursor is on the move line, the last row
+        for i, p in enumerate(shown):                     # over the text: the cursor is on the move line, the last row
+            px = pane.drawings.best(pdf, p)
+            if px is None or px.height <= drawn_at.get(p, 0):
+                continue
+            r, c = divmod(i, g.per_row)
+            y, x = 1 + r * (g.h + 1), 1 + c * (g.w + 2)
             SEAMS.picture(pane.term, png(frame(px, aspect).part), g.w, g.h, rows - y, x)
+            drawn_at[p] = px.height
         k, drawn = "", False
         while not k and not drawn:
             ready = select.select([fd, pane.drawings.wake_r], [], [], 0.5)[0]
@@ -2202,6 +2233,7 @@ def overview(pane: Pane, pdf: Path, fd: int, changes: Changes) -> None:
                 else:
                     changes.keep(pdf, write_pages(pane.s, pdf, order))
                     pane.changed(pdf)
+                    layout = None                         # the pages in their new places
                     said = f"pages {' '.join(map(str, order))} -- written; u takes it back"
             except PdfError as e:
                 said = f"refused: {e.text}"
@@ -2218,6 +2250,7 @@ def overview(pane: Pane, pdf: Path, fd: int, changes: Changes) -> None:
                     for _, place in last.back:
                         pane.drawings.forget(place)
                     pane.changed(pdf)
+                    layout = None
                     said = "the last change taken back"
                 except PdfError as e:
                     said = f"refused: {e.text}"
@@ -2970,7 +3003,7 @@ def t_page_keys(t: T) -> None:
         tt = T(d)
         pane = _pane(_stub_mutool(tt))
         seen: list[tuple[int, float, float]] = []
-        zooming = [""]
+        zooming, turning, x0 = [""], [""], [0, 0]
 
         def body(cap: io.StringIO) -> None:
             if slow:
@@ -2990,10 +3023,13 @@ def t_page_keys(t: T) -> None:
                 t.check(pane.act(k), f"{k!r} is a page key")
                 seen.append((pane.page, round(pane.z, 3), round(pane.cx, 2)))
             zooming[0] = cap.getvalue()
+            x0[0] = pane.at.x0
             for k in (PAGE_DOWN, PAGE_DOWN, PAGE_DOWN, PAGE_UP):
                 pane.act(k)
                 seen.append((pane.page, pane.z, pane.cx))
             t.check(not pane.act("q") and not pane.act("a"), "q and a are no page keys")
+            turning[0] = cap.getvalue()[len(zooming[0]):]
+            x0[1] = pane.at.x0
         drawn = _screen(body)
         case = "sharp slow" if slow else "sharp drawn"
         t.check(seen[:5] == [(1, 1.25, 0.5), (1, 1.25, 0.6), (1, 1.25, 0.6), (1, 1.25, 0.4), (1, 1.0, 0.5)],
@@ -3002,6 +3038,10 @@ def t_page_keys(t: T) -> None:
                 f"{case}: pages, the last a bell: {[x[0] for x in seen[5:]]}")
         t.check(zooming[0].count("<picture ") == 5 and "\x1b[2J" not in zooming[0],
                 f"{case}: 5 draws, no clear: {zooming[0].count('<picture ')}")
+        t.check("\x1b[2J" not in turning[0] and turning[0].count("<picture ") >= 3 and x0[0] == x0[1],
+                f"{case}: each page turned drawn over the last -- no clear (the black screen of ada, 2026-12-02), "
+                f"the column where it was: {turning[0].count(chr(27) + '[2J')} clears, "
+                f"{turning[0].count('<picture ')} pictures, column {x0[0]} -> {x0[1]}")
     for slow in (1.5, 0.0):
         run(slow)
 
@@ -3135,8 +3175,10 @@ def _on_iterm2(t: T, keys: bytes, quiet: float, options: Sequence[str] = (), pdf
     40 cells of 10 x 20 pixels -- that answers as iTerm2 did on 2026-11-24:
     XTVERSION, DA1, and each picture with PICTURE_ANSWER. KEYS are typed once
     no picture came for QUIET seconds, or 8 s after the first one. FILE:
-    a stand-in drawn by the stand-in mutool (--config); PDF: that real one,
-    with the default config -- the real mutool."""
+    a stand-in drawn by the stand-in mutool, configured by $MY_PDF_CONFIG --
+    not --config, which start_first takes for no plain `my-pdf <FILE>` and
+    starts nothing for; PDF: that real one, with the default config -- the
+    real mutool."""
     import fcntl
     import pty
     import select
@@ -3145,13 +3187,13 @@ def _on_iterm2(t: T, keys: bytes, quiet: float, options: Sequence[str] = (), pdf
     s = _stub_mutool(t)
     conf = t.dir / "m.conf"
     conf.write_text(f'MUTOOL="{s.mutool}"\nQPDF="{s.qpdf}"\n', encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "MY_PDF_CONFIG")} | {"HOME": str(t.dir)}
     if pdf is None:
         pdf = t.dir / "bill.pdf"
         pdf.write_bytes(b"%PDF")
-        options = (*options, "--config", str(conf))
+        env["MY_PDF_CONFIG"] = str(conf)
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 160, 1600, 800))
-    env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "MY_PDF_CONFIG")} | {"HOME": str(t.dir)}
     proc = subprocess.Popen([sys.executable, "-I", "-S", os.path.realpath(__file__), *options, str(pdf)],
                             stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True,
                             preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
@@ -3644,6 +3686,48 @@ def t_overview_moves(t: T) -> None:
     small = [m for m in _PICTURE.findall(drawn) if int(m[1]) < 39]
     t.check(bool(small) and all(int(m[4]) == 40 - 1 - (int(m[1]) + 1) * k for m in small[:1] for k in (0,)),
             f"the small pages drawn from the move line, the last row: {small[:2]}")
+
+
+def t_overview_typing(t: T) -> None:
+    """The real case (ada, 2026-12-02, over ssh: "in preview: each char you
+    enter it rebuilds the full page"): the overview is drawn whole once --
+    one clear, each page's picture as it comes in, once -- and a character
+    typed on the move line writes that line alone: no clear, no picture."""
+    pdf = t.dir / "o.pdf"
+    pdf.write_bytes(b"%PDF")
+    pane = _pane(_stub_mutool(t))
+    pane.pdf, pane.pages = pdf, 3
+    r, w = os.pipe()
+    mark = [0]
+    try:
+        def body(cap: io.StringIO) -> None:
+            import threading as th
+
+            def keys() -> None:
+                deadline = time.time() + 10
+                while any(pane.drawings.best(pdf, p) is None for p in (1, 2, 3)) and time.time() < deadline:
+                    time.sleep(0.05)
+                time.sleep(0.5)                          # the last page's picture drawn
+                mark[0] = len(cap.getvalue())
+                for c in b"p3b":
+                    os.write(w, bytes([c]))
+                    time.sleep(0.2)
+                os.write(w, b"\x1b")                     # the line emptied
+                time.sleep(0.2)
+                os.write(w, b"\x1b")                     # back
+            th.Thread(target=keys, daemon=True).start()
+            overview(pane, pdf, r, Changes(pane.s))
+        drawn = _screen(body)
+    finally:
+        os.close(r)
+        os.close(w)
+    first, typing = drawn[:mark[0]], drawn[mark[0]:]
+    cols = sorted(m[5] for m in _PICTURE.findall(first))
+    t.check(first.count("\x1b[2J") == 1 and len(cols) == 3 and len(set(cols)) == 3,
+            f"drawn whole once, each page once: {first.count(chr(27) + '[2J')} clears, pictures at columns {cols}")
+    t.check("\x1b[2J" not in typing and "<picture " not in typing and "move> p3b" in typing,
+            f"typing writes the move line alone: {typing.count(chr(27) + '[2J')} clears, "
+            f"{typing.count('<picture ')} pictures, {typing[-200:]!r}")
 
 
 def t_cli_verbs(t: T) -> None:
@@ -4188,7 +4272,7 @@ def t_default(t: T) -> None:
 TESTS: Final = (t_ctrl_c_while_starting, t_no_my_term, t_column_beside_page, t_pnm_and_box, t_png_valid, t_draw_in_memory, t_page_keys,
                 t_picture_box_shape, t_column_kept, t_scroll_redraws, t_wait_draws_sharp,
                 t_picture_answer_dropped, t_first_early, t_first_taken_over, t_picture_answer_read_key, t_blurry_first_adaptive, t_embed_api, t_pane_why, t_config, t_cli, t_complete, t_moves, t_reorder_cli,
-                t_changes_undo, t_leftovers, t_grid, t_overview_moves, t_cli_verbs, t_forget_stale,
+                t_changes_undo, t_leftovers, t_grid, t_overview_moves, t_overview_typing, t_cli_verbs, t_forget_stale,
                 t_rename, t_trash_cli, t_print, t_changes_rename, t_edit_line,
                 t_split, t_split_cli, t_join_cli, t_embed_spec, t_pane_do, t_install, t_install_programs, t_app_real, t_default)
 
