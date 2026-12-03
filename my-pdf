@@ -3236,13 +3236,42 @@ def _on_iterm2(t: T, keys: bytes, quiet: float, options: Sequence[str] = (), pdf
             if first and not typed and (now - last >= quiet or now - first >= 8):
                 before, typed = pictures, now
                 say(keys)
-        rc = proc.poll()
+        rc = _ended(proc)
     finally:
         if proc.poll() is None:
             proc.kill()
         proc.wait()
         os.close(master)
     return Replayed(rc, wrote.decode("utf-8", "replace"), before, pictures)
+
+
+def _ended(proc: subprocess.Popen[bytes], grace: float = 2.0) -> int | None:
+    """A child's exit code once its side of the terminal closed: its files close
+    before the system reports it ended, so a poll at that moment may still say
+    None (ada, 2026-12-02: Ctrl-C's message written, rc None). Still running
+    GRACE seconds later: None -- a viewer that hangs still fails its test."""
+    try:
+        return proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def t_exit_code_after_close(t: T) -> None:
+    """The real case (ada, 2026-12-02, t_picture_answer_dropped: 'Ctrl-C at
+    its first press: rc None' beside the viewer's own interrupted line): a
+    child that closes its output, then ends with 130 a moment later, is read
+    as 130, not None; one that keeps running is None after the grace."""
+    code = "import os, time; os.close(1); os.close(2); time.sleep(0.4); raise SystemExit(130)"
+    proc = subprocess.Popen([sys.executable, "-I", "-S", "-c", code], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    assert proc.stdout is not None
+    t.check(proc.stdout.read() == b"", "its output closed first")
+    t.check((rc := _ended(proc)) == 130, f"read after the close: rc {rc}")
+    proc = subprocess.Popen([sys.executable, "-I", "-S", "-c", "import time; time.sleep(30)"])
+    try:
+        t.check((rc := _ended(proc, 0.2)) is None, f"still running: rc {rc}")
+    finally:
+        proc.kill()
+        proc.wait()
 
 
 def t_picture_answer_dropped(t: T) -> None:
@@ -4271,7 +4300,7 @@ def t_default(t: T) -> None:
 
 TESTS: Final = (t_ctrl_c_while_starting, t_no_my_term, t_column_beside_page, t_pnm_and_box, t_png_valid, t_draw_in_memory, t_page_keys,
                 t_picture_box_shape, t_column_kept, t_scroll_redraws, t_wait_draws_sharp,
-                t_picture_answer_dropped, t_first_early, t_first_taken_over, t_picture_answer_read_key, t_blurry_first_adaptive, t_embed_api, t_pane_why, t_config, t_cli, t_complete, t_moves, t_reorder_cli,
+                t_exit_code_after_close, t_picture_answer_dropped, t_first_early, t_first_taken_over, t_picture_answer_read_key, t_blurry_first_adaptive, t_embed_api, t_pane_why, t_config, t_cli, t_complete, t_moves, t_reorder_cli,
                 t_changes_undo, t_leftovers, t_grid, t_overview_moves, t_overview_typing, t_cli_verbs, t_forget_stale,
                 t_rename, t_trash_cli, t_print, t_changes_rename, t_edit_line,
                 t_split, t_split_cli, t_join_cli, t_embed_spec, t_pane_do, t_install, t_install_programs, t_app_real, t_default)
