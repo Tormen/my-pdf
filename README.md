@@ -90,8 +90,8 @@ working, as early as possible. Standalone, and as a module other tools embed
   write beside the page (lines start at its edge, a long one wrapped there and
   going on `at.indent` -- 2 -- spaces in; the
   column stays where `show` put it, and a line that moves the screen up has the
-  page drawn again by the next `refresh()`), `end()` to give the screen back
-  and the old versions to the Trash. The edit functions are on only where the
+  page drawn again by the next `refresh()`), `end()` to take the pictures off, give the screen back
+  and send the old versions to the Trash. The edit functions are on only where the
   host says, in one spec: `pane.functions("e-split,append,prepend,reorder",
   own="TrP")` -- comma-separated `<function>` or `<function>=<keys>`, keys in a
   row a cascade, an optional `<prefix>-` for all: that one is `e x`, `e a`,

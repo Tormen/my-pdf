@@ -440,6 +440,18 @@ def picture(term: Terminal | None, data: bytes, cols: int, rows: int, up: int, c
     return my_term.show(term, data, cols, rows, up, col, fd_in=0, fd_out=2)
 
 
+def unpicture(term: Terminal | None) -> bool:
+    """Every picture drawn taken off the screen (kitty's delete), before the
+    screen is given back: True. iTerm2 keeps a picture over the shell's
+    lines after the alternate screen is left (macado, 2026-11-24). False,
+    nothing written, when TERM is None or draws none."""
+    if term is None:
+        return False
+    import my_term
+    sys.stderr.flush()
+    return my_term.clear_images(term, fd_out=2)
+
+
 def _not_terminal(fd: int) -> str:
     """What FD is when it is no terminal -- 'a pipe', 'a file', 'a socket',
     'a device' (/dev/null), 'closed' -- else "": the raw value beside Pane.of's why."""
@@ -1733,7 +1745,7 @@ class Pane:
     page over the last -- never a clear between. The first picture of a
     page is a quick blurry one only while the sharp one is not ready; the
     next and previous pages are drawn behind the one shown. start() takes
-    the alternate screen, end() gives it back."""
+    the alternate screen, end() takes the pictures off and gives it back."""
 
     def __init__(self, s: Settings = DEFAULTS, term: Terminal | None = None) -> None:
         self.s = s
@@ -1798,13 +1810,17 @@ class Pane:
         self.cell = cell_size(*SEAMS.screen_size())
 
     def end(self) -> list[str]:
-        """The screen as it was before start(); the old versions the
-        functions kept for undo to the Trash -- what to say, a line each."""
-        said = self.changes.end()
-        if self.started:
-            self.started = False
-            self.put("\x1b[?1049l")
-        return said
+        """The screen as it was before start(), every picture taken off it
+        first (iTerm2 would leave one over the shell's lines); the old
+        versions the functions kept for undo to the Trash -- what to say, a
+        line each. The screen comes back even when the Trash fails."""
+        try:
+            return self.changes.end()
+        finally:
+            if self.started:
+                self.started = False
+                unpicture(self.term)
+                self.put("\x1b[?1049l")
 
     def functions(self, spec: str, own: Sequence[str] = ()) -> None:
         """The functions SPEC turns on, on its keys (embed) -- OWN the keys
@@ -3159,6 +3175,7 @@ def t_wait_draws_sharp(t: T) -> None:
 
 _ASKED: Final = re.compile(rb"\x1b\[>q|\x1b\[c|\x1b_G[^\x1b]*\x1b\\")     # what the viewer asks a terminal, and a picture's every escape
 PICTURE_ANSWER: Final = b"\x1b_Gi=0;OK\x1b\\"                              # iTerm2's answer to a picture, as the screenshots show it
+CLEARED: Final = "\x1b_Ga=d,d=A,q=2\x1b\\\x1b[?1049l"                       # every picture deleted, then the screen given back
 
 
 @dataclass(frozen=True)
@@ -3289,8 +3306,9 @@ def t_picture_answer_dropped(t: T) -> None:
             f"the page drawn blurry, then sharp, then no more: {got.before} pictures before q, {got.pictures} in all")
     t.check("\a" not in got.wrote, f"no beep: {got.wrote.count(chr(7))}")
     t.check("Gi=0;OK" not in got.wrote, "nothing of the answer on the screen")
-    t.check(got.wrote.rstrip().endswith("\x1b[?1049l"), f"the screen given back: {got.wrote[-40:]!r}")
+    t.check(got.wrote.rstrip().endswith(CLEARED), f"the pictures taken off, the screen given back: {got.wrote[-60:]!r}")
     got = _on_iterm2(t, b"\x03", 0.3)
+    t.check(CLEARED in got.wrote, f"Ctrl-C: the pictures taken off before the screen is given back: {got.wrote[-120:]!r}")
     end = got.wrote.rpartition("\x1b[?1049l")[2].strip()
     t.check(got.rc == 130 and end == f"my-pdf: interrupted (Ctrl-C) while viewing {t.dir / 'bill.pdf'} -- nothing was changed",
             f"Ctrl-C at its first press: rc {got.rc} {end!r}")
@@ -3355,6 +3373,44 @@ def t_first_taken_over(t: T) -> None:
             _first.discard()
         _first = None
         TIMES.clear()
+
+
+def t_end_unpictures(t: T) -> None:
+    """The real case (macado, 2026-11-24, iTerm2, 3.png): after the run the
+    page's picture still lay over the shell's lines. Pane.end() deletes every
+    picture, then gives the screen back -- also when trashing the old
+    versions fails; with no terminal to draw on it only gives the screen
+    back. Off a pty: stderr's fd read from a file."""
+    my_term_file()
+    import my_term
+
+    def ended(term: Terminal | None, fail: bool) -> str:
+        pane = Pane(DEFAULTS, term)
+        pane.started = True
+        if fail:
+            def boom() -> list[str]:
+                raise OSError("trash refused")
+            pane.changes.end = boom  # type: ignore[method-assign]
+        out = t.dir / "fd2"
+        saved = os.dup(2)
+        with out.open("w") as fh:
+            sys.stderr.flush()
+            os.dup2(fh.fileno(), 2)
+            try:
+                pane.end()
+            except OSError:
+                pass
+            finally:
+                sys.stderr.flush()
+                os.dup2(saved, 2)
+                os.close(saved)
+        return out.read_text(encoding="utf-8")
+    iterm = my_term.Terminal("iterm2", "iTerm2 3.7.9", False, False, True)
+    for fail in (False, True):
+        got = ended(iterm, fail)
+        t.check(got == CLEARED, f"iTerm2{', trash failing' if fail else ''}: {got!r}")
+    got = ended(None, False)
+    t.check(got == "\x1b[?1049l", f"no terminal: the screen given back alone: {got!r}")
 
 
 def t_picture_answer_read_key(t: T) -> None:
@@ -4302,7 +4358,7 @@ def t_default(t: T) -> None:
 
 TESTS: Final = (t_ctrl_c_while_starting, t_no_my_term, t_column_beside_page, t_pnm_and_box, t_png_valid, t_draw_in_memory, t_page_keys,
                 t_picture_box_shape, t_column_kept, t_scroll_redraws, t_wait_draws_sharp,
-                t_exit_code_after_close, t_picture_answer_dropped, t_first_early, t_first_taken_over, t_picture_answer_read_key, t_blurry_first_adaptive, t_embed_api, t_pane_why, t_config, t_cli, t_complete, t_moves, t_reorder_cli,
+                t_exit_code_after_close, t_picture_answer_dropped, t_first_early, t_first_taken_over, t_end_unpictures, t_picture_answer_read_key,t_blurry_first_adaptive, t_embed_api, t_pane_why, t_config, t_cli, t_complete, t_moves, t_reorder_cli,
                 t_changes_undo, t_leftovers, t_grid, t_overview_moves, t_overview_typing, t_cli_verbs, t_forget_stale,
                 t_rename, t_trash_cli, t_print, t_changes_rename, t_edit_line,
                 t_split, t_split_cli, t_join_cli, t_embed_spec, t_pane_do, t_install, t_install_programs, t_app_real, t_default)
