@@ -137,6 +137,10 @@ working, as early as possible. Standalone, and as a module other tools embed
   PATH (`ln -s "$PWD/my-pdf/my-pdf" ~/bin/`): it finds `my_term.py` through
   the link. Then `sudo my-pdf --install go` for mutool, qpdf and the app.
 
+## License
+
+GPL-3.0 -- see `LICENSE`.
+
 ## Learned
 
 ### 2026-11-30 02:50  #FROM:/usr/bin/osacompile (macOS 27.0, a real `--install go` into a temp folder)
