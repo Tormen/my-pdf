@@ -1664,15 +1664,16 @@ PAGE_DOWN: Final = "\x1b[6~"
 PAGE_UP: Final = "\x1b[5~"
 PAGE_KEYS: Final = ("+", "=", "-", "0", *PAGE_ARROWS, PAGE_DOWN, PAGE_UP)
 
-FUNCTIONS: Final = {"reorder": "o", "rename": "r", "trash": "T", "split": "s", "append": "a", "prepend": "p", "print": "P"}
-LABELS: Final = {"reorder": "overview", "rename": "rename", "trash": "Trash", "split": "split here",
+# Off the house's own keys: `o` is ok and `s` skip in every prompt (my_term), so the grid is `g`, split `x` (cut).
+FUNCTIONS: Final = {"reorder": "g", "rename": "r", "trash": "T", "split": "x", "append": "a", "prepend": "p", "print": "P"}
+LABELS: Final = {"reorder": "grid", "rename": "rename", "trash": "Trash", "split": "split here",
                  "append": "append", "prepend": "prepend", "print": "Print"}
 
 
 def embed(spec: str, own: Sequence[str] = ()) -> dict[str, str]:
     """The functions SPEC turns on, as the keys typed (a cascade) -> the
     function. SPEC: `<function>` or `<function>=<keys>`, comma-separated,
-    behind an optional `<prefix>-` for all -- `e-split,append` is `e s`,
+    behind an optional `<prefix>-` for all -- `e-split,append` is `e x`,
     `e a`; `split=es,trash=eT` names each; `all` every function on its
     viewer key. A function not named is off; "" turns none on. An unknown
     function, one named twice, a cascade twice or the start of another, a
@@ -1811,7 +1812,7 @@ class Pane:
         self.on = embed(spec, own)
 
     def keys(self) -> str:
-        """The functions on, as a key line: `[o]verview [r]ename [T]rash ...`."""
+        """The functions on, as a key line: `[g]rid [r]ename [T]rash ...`."""
         def label(cascade: str, fn: str) -> str:
             word = LABELS[fn]
             return word.replace(cascade, f"[{cascade}]", 1) if len(cascade) == 1 and cascade in word else f"[{cascade}] {word}"
@@ -2333,7 +2334,7 @@ def edit_line(fd: int, put: Callable[[str], None], prompt: str, value: str,
 
 
 def view(s: Settings, pdf: Path, start_overview: bool = False) -> int:
-    """`my-pdf <FILE>`: the viewer -- the page and its keys, `o` the
+    """`my-pdf <FILE>`: the viewer -- the page and its keys, `g` the
     overview (START_OVERVIEW: `my-pdf pages`), `u` undoes the last change;
     without a terminal that draws pictures, Quick Look shows it. What an
     earlier run that ended early left beside the file goes to the Trash first."""
@@ -2447,10 +2448,10 @@ MOVES  name pages by the numbers shown: several on one line all by the
 VIEWER KEYS  PageDown PageUp  the next / previous page (Fn+Down, Fn+Up)
              + = - 0          zoom in, out, fit again -- around the middle
              arrows           pan PAN_STEP of what is shown, to the page's edge
-             o                the overview: every page small, its number under it;
+             g                the grid: every page small, its number under it;
                               a move typed, then Enter (Enter alone or Esc: back)
              r                rename (an edit line; Tab completes, Tab-Tab lists)
-             s                split: before the pages typed (the one shown offered)
+             x                split: before the pages typed (the one shown offered)
              a p              append, prepend: another file's pages (an edit line)
              T                to the Trash, and the viewer ends
              P                its print dialog (Preview's), PRINT_TIMEOUT
@@ -2480,7 +2481,7 @@ CONFIG  KEY="value" lines, read and never run -- the first found of
 AS A MODULE  another tool loads this file and embeds its Pane (API {API}): the
   page beside its own text, the page keys with it -- my-docs' sort does.
   Pane.functions(SPEC) turns the viewer's functions on, on keys the host
-  picks (`e-split,append`: e s, e a); Pane.do(KEY) runs one, Pane.undo()
+  picks (`e-split,append`: e x, e a); Pane.do(KEY) runs one, Pane.undo()
   takes the last back, each answers a Did; Pane.end() trashes the old versions.
 
 EXIT  0 done; 2 an error -- one line, ERROR <code>; 130 Ctrl-C; 70 a bug --
@@ -4033,22 +4034,23 @@ def t_embed_spec(t: T) -> None:
     cascade twice or the start of another, a page key, the host's own key:
     each an ERROR. Pane.keys says them, the key in the word where it is one."""
     t.check(embed("all") == {v: k for k, v in FUNCTIONS.items()} and embed("") == {}, f"{embed('all')}")
-    t.check(embed("e-split,append") == {"es": "split", "ea": "append"}, f"{embed('e-split,append')}")
+    t.check(embed("e-split,append") == {"ex": "split", "ea": "append"}, f"{embed('e-split,append')}")
     t.check(embed("split=es,trash=eT") == {"es": "split", "eT": "trash"}, f"{embed('split=es,trash=eT')}")
     for spec, own, code in (("nope", (), "097"), ("all=x", (), "097"), ("split=", (), "097"), ("split,split", (), "097"),
                             ("split=e,append=ea", (), "098"), ("split=x,append=x", (), "098"), ("split=+", (), "099"),
-                            ("all", ("s",), "099")):
+                            ("all", ("x",), "099")):
         t.check(_code(lambda: embed(spec, own)) == code, f"{spec!r} {own}: {_code(lambda: embed(spec, own))}, not {code}")
     pane = Pane(DEFAULTS)
     pane.functions("all", ("q", "u"))
     keys = pane.keys()
+    t.check("o" not in pane.on and "s" not in pane.on, f"the house's ok and skip left free: {sorted(pane.on)}")
     pane.functions("e-split,append")
-    t.check(keys == "[o]verview [r]ename [T]rash [s]plit here [a]ppend [p]repend [P]rint"
-            and pane.keys() == "[es] split here [ea] append", f"{keys!r} {pane.keys()!r}")
+    t.check(keys == "[g]rid [r]ename [T]rash [x] split here [a]ppend [p]repend [P]rint"
+            and pane.keys() == "[ex] split here [ea] append", f"{keys!r} {pane.keys()!r}")
 
 
 def t_pane_do(t: T) -> None:
-    """A host's keys through Pane.do: s splits before the page typed (the
+    """A host's keys through Pane.do: x splits before the page typed (the
     one shown offered) and shows the part it is in, at its own number; a
     then a file's name appends it; u takes each back, newest first -- the
     files as they were, nothing left beside them; a cascade's first key
@@ -4066,7 +4068,7 @@ def t_pane_do(t: T) -> None:
         def body(_cap: io.StringIO) -> None:
             pane.show(pdf, 5)
             os.write(w, b"\r")
-            d = pane.do("s", r, lambda _x: None)
+            d = pane.do("x", r, lambda _x: None)
             got.append(f"{d.said if d else None} | {pane.pdf.name if pane.pdf else None} p{pane.page}")
             u = pane.undo()
             got.append(f"{u.said if u else None} | {pane.pdf.name if pane.pdf else None} p{pane.page}")

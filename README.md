@@ -27,7 +27,7 @@ working, as early as possible. Standalone, and as a module other tools embed
   through tmux is not seen to draw yet). Another terminal, or a window too
   small: the file opens in Quick Look, and one line says why. The page is drawn by kitty's graphics protocol, which stretches a
   picture to its cells: each is cut to their shape, white beyond the page.
-- **Reordering.** `o` in the viewer, or `my-pdf pages <FILE>`, shows every
+- **Reordering.** `g` (grid) in the viewer, or `my-pdf pages <FILE>`, shows every
   page small with its number under it, as large as lets them all fit
   (PageDown/PageUp for more). A move is typed on the line at the bottom --
   only that line changes while it is typed -- and Enter does it: `p9a5` puts page 9 after page 5, `p8b3` page 8 right before
@@ -48,7 +48,7 @@ working, as early as possible. Standalone, and as a module other tools embed
   into a folder that is not; `u` takes it back (refused when the old name was
   taken meanwhile). The same as verbs: `rename <FILE> <NEW>`, `trash
   <FILE>..` (one missing is an ERROR line, the others still go), `print <FILE>`.
-- **Split, append, prepend.** In the viewer `s` asks `split before pages:` on
+- **Split, append, prepend.** In the viewer `x` (cut) asks `split before pages:` on
   an edit line, the page shown filled in (from page 2 on): Enter splits there,
   or more pages are typed (`3 7`). The parts are written beside the file,
   `<name> p1-2.pdf`, `<name> p3-6.pdf`, `<name> p7-12.pdf` -- never over a file
@@ -94,9 +94,9 @@ working, as early as possible. Standalone, and as a module other tools embed
   and the old versions to the Trash. The edit functions are on only where the
   host says, in one spec: `pane.functions("e-split,append,prepend,reorder",
   own="TrP")` -- comma-separated `<function>` or `<function>=<keys>`, keys in a
-  row a cascade, an optional `<prefix>-` for all: that one is `e s`, `e a`,
-  `e p`, `e o`; `split=es,trash=eT` names each; `all` is every function on its
-  viewer key (`o r T s a p P`), `e-all` all behind `e`. An unknown function, a
+  row a cascade, an optional `<prefix>-` for all: that one is `e x`, `e a`,
+  `e p`, `e g`; `split=es,trash=eT` names each; `all` is every function on its
+  viewer key (`g r T x a p P`, off the house's `o` ok and `s` skip), `e-all` all behind `e`. An unknown function, a
   key used twice, a cascade that starts another, or one on a page key or on
   the host's own keys (`own`) is an ERROR when the host starts. Then
   `do(key, fd, put)` runs one (None: not one of them) and `undo()` takes the
