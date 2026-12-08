@@ -187,7 +187,7 @@ if TYPE_CHECKING:
     from my_term import Terminal
 
 SCRIPT_NAME: Final = "my-pdf"
-SCRIPT_VERSION: Final = "0.4"
+SCRIPT_VERSION: Final = "0.5"
 API: Final = 3                    # the interface hosts embed (Pane, Column, ColumnAt, PAGE_KEYS): a host checks it
 SITE_CONF: Final = "/LINKS/default/site.conf"
 
