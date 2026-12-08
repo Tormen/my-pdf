@@ -1388,15 +1388,31 @@ def app_build(here: Path | None = None) -> AppBuild:
     return AppBuild(mypdf, script, icns, h.hexdigest()[:12])
 
 
-def installed_build(app: Path) -> str:
-    """The build id in APP's Info.plist; "" when there is none or it cannot be read."""
+def app_there(app: Path) -> tuple[str, str]:
+    """The build id in APP's Info.plist, and what APP is, in a few words:
+    `build <id>`; `not installed`; its Info.plist unreadable, with the
+    reason (a permission changed: the app may be my-pdf's all the same);
+    `another app, no build of my-pdf's in its Info.plist`. The id is ""
+    but in the first case."""
     import plistlib
+    plist = app / "Contents" / "Info.plist"
+    if not app.exists():
+        return "", "not installed"
     try:
-        with (app / "Contents" / "Info.plist").open("rb") as f:
+        with plist.open("rb") as f:
             got = plistlib.load(f).get("MyPdfBuild", "")
-    except (OSError, ValueError, plistlib.InvalidFileException):
-        return ""
-    return got if isinstance(got, str) else ""
+    except OSError as e:
+        return "", f"{plist} unreadable: {e.strerror or e}"
+    except (ValueError, plistlib.InvalidFileException) as e:
+        return "", f"{plist} no plist: {e}"
+    if isinstance(got, str) and got:
+        return got, f"build {got}"
+    return "", "another app, no build of my-pdf's in its Info.plist"
+
+
+def installed_build(app: Path) -> str:
+    """The build id in APP's Info.plist; "" when there is none or it cannot be read (app_there says which)."""
+    return app_there(app)[0]
 
 
 def _tool(argv: Sequence[str], code: str, what: str, timeout: float = 120) -> None:
@@ -1490,8 +1506,7 @@ def cmd_install(s: Settings, go: bool, want: AppBuild | None = None) -> int:
     phase("checking my-pdf.app")
     app = Path(SEAMS.apps) / APP_NAME
     want = want or app_build()
-    have = installed_build(app)
-    there = f"build {have}" if have else "another app, no build of my-pdf's" if app.exists() else "not installed"
+    have, there = app_there(app)
     OUT.result(f"    > {app}: {there}; this my-pdf's: build {want.build} -- opens a PDF in an iTerm2 window "
                f"running {want.mypdf}")
     todo = ([f"brew install {' '.join(formulas)}"] if formulas else []) + \
@@ -4226,6 +4241,21 @@ def t_install(t: T) -> None:
                 and f'property myPdf : "{want.mypdf}"' in (res / "script.applescript").read_text(encoding="utf-8")
                 and sorted(x.name for x in (t.dir / "Applications").iterdir()) == [APP_NAME], f"{out!r} {keys}")
         t.check("in place -- nothing to do" in _said(lambda: cmd_install(s, True, want)), "again: in place")
+        plist = app / "Contents" / "Info.plist"       # horse, 2026-12-08: an app of ours said 'another app'
+        plist.chmod(0)
+        try:
+            out = _said(lambda: cmd_install(s, False, want))
+        finally:
+            plist.chmod(0o644)
+        t.check(f"{plist} unreadable: Permission denied" in out and "another app" not in out, f"unreadable Info.plist: {out!r}")
+        keys.pop("MyPdfBuild")
+        with plist.open("wb") as f:
+            plistlib.dump(keys, f)
+        out = _said(lambda: cmd_install(s, False, want))
+        t.check("another app, no build of my-pdf's in its Info.plist" in out, f"no MyPdfBuild: {out!r}")
+        keys["MyPdfBuild"] = want.build
+        with plist.open("wb") as f:
+            plistlib.dump(keys, f)
         newer = app_build(t.dir / "bin")
         out = _said(lambda: cmd_install(s, True, newer))
         t.check("the one it replaced to the Trash" in out and installed_build(app) == newer.build
