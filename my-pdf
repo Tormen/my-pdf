@@ -1388,12 +1388,53 @@ def app_build(here: Path | None = None) -> AppBuild:
     return AppBuild(mypdf, script, icns, h.hexdigest()[:12])
 
 
+_SHARED: Final = 0o004           # what every user needs on a file of the app: read
+_SHARED_DIR: Final = 0o005       # ... and on a folder: read and search
+
+
+def _entries(app: Path) -> list[tuple[Path, int]]:
+    """APP and every entry below it, each with its lstat mode, symbolic links
+    left out; a folder that cannot be listed: an OSError naming it."""
+    import stat
+
+    def raise_it(e: OSError) -> None:
+        raise e
+    found = [(app, app.lstat().st_mode)]
+    for d, dirs, files in os.walk(app, onerror=raise_it):
+        found += [(p, p.lstat().st_mode) for p in (Path(d) / n for n in [*dirs, *files])]
+    return [(p, m) for p, m in found if not stat.S_ISLNK(m)]
+
+
+def _closed(app: Path) -> str:
+    """The first entry of APP some user cannot read -- a file without o+r, a
+    folder without o+rx -- as `<path> (mode 0600)`; "" when there is none.
+    Root reads every file whatever its mode: this is how --install, run as
+    root, sees an app only root can open."""
+    import stat
+    for p, mode in _entries(app):
+        need = _SHARED_DIR if stat.S_ISDIR(mode) else _SHARED
+        if mode & need != need:
+            return f"{p} (mode {stat.S_IMODE(mode):04o})"
+    return ""
+
+
+def _share(app: Path) -> None:
+    """Every entry of APP readable by every user, a folder searchable too, an
+    executable executable -- whatever the umask that built it: osacompile and
+    Python write with the caller's, and root's may be 077."""
+    import stat
+    for p, mode in _entries(app):
+        add = _SHARED_DIR if stat.S_ISDIR(mode) or mode & stat.S_IXUSR else _SHARED
+        p.chmod(stat.S_IMODE(mode) | add | add << 3)
+
+
 def app_there(app: Path) -> tuple[str, str]:
     """The build id in APP's Info.plist, and what APP is, in a few words:
     `build <id>`; `not installed`; its Info.plist unreadable, with the
     reason (a permission changed: the app may be my-pdf's all the same);
-    `another app, no build of my-pdf's in its Info.plist`. The id is ""
-    but in the first case."""
+    `another app, no build of my-pdf's in its Info.plist`; `build <id>, but
+    <entry> (mode 0600) is not readable by every user` (_closed). The id is
+    "" but in the first case: an app some user cannot open is no app in place."""
     import plistlib
     plist = app / "Contents" / "Info.plist"
     if not app.exists():
@@ -1405,9 +1446,15 @@ def app_there(app: Path) -> tuple[str, str]:
         return "", f"{plist} unreadable: {e.strerror or e}"
     except (ValueError, plistlib.InvalidFileException) as e:
         return "", f"{plist} no plist: {e}"
-    if isinstance(got, str) and got:
-        return got, f"build {got}"
-    return "", "another app, no build of my-pdf's in its Info.plist"
+    if not (isinstance(got, str) and got):
+        return "", "another app, no build of my-pdf's in its Info.plist"
+    try:
+        closed = _closed(app)
+    except OSError as e:
+        closed = f"{e.filename} ({e.strerror or e})"
+    if closed:
+        return "", f"build {got}, but {closed} is not readable by every user"
+    return got, f"build {got}"
 
 
 def installed_build(app: Path) -> str:
@@ -1427,7 +1474,7 @@ def _tool(argv: Sequence[str], code: str, what: str, timeout: float = 120) -> No
 
 def build_app(s: Settings, app: Path, want: AppBuild) -> bool:
     """WANT built beside APP -- osacompile's applet, its Info.plist and icon
-    set, signed ad hoc -- then put in APP's place by one rename; the app it
+    set, readable by every user (_share), signed ad hoc -- then put in APP's place by one rename; the app it
     replaces to the Trash: whether there was one. Nothing changes when a
     step fails: the half-built app is removed."""
     import plistlib
@@ -1461,6 +1508,7 @@ def build_app(s: Settings, app: Path, want: AppBuild) -> bool:
             for gone in ("droplet.icns", "Assets.car"):
                 (res / gone).unlink(missing_ok=True)
             shutil.copyfile(want.icns, res / ICNS)
+            _share(new)
         except (OSError, ValueError, plistlib.InvalidFileException) as e:
             err("103", f"{new}: its Info.plist and icon: {getattr(e, 'strerror', None) or e}")
         _tool([SEAMS.codesign, "--force", "--sign", "-", str(new)], "103", f"{new}: codesign")
@@ -4267,6 +4315,40 @@ def t_install(t: T) -> None:
         SEAMS.apps, SEAMS.osacompile, SEAMS.codesign, SEAMS.geteuid, SEAMS.brew = old
 
 
+def t_install_shared(t: T) -> None:
+    """--install go under a umask of 077, as root's may be (horse, 2026-12-08:
+    me's --install said 'another app, no build of my-pdf's' for the app root
+    had built, root's said build 2c4d68b72428): every folder of the app
+    readable and searchable by every user, every file readable. An app of this
+    build some user cannot read is not in place: said with the entry and its
+    mode, and go builds it anew."""
+    old = SEAMS.apps, SEAMS.osacompile, SEAMS.codesign, SEAMS.geteuid, SEAMS.brew
+    s = dataclasses.replace(_stub_qpdf(t), mutool=_stub_mutool(t).mutool)      # both there: no brew
+    mask = os.umask(0o077)
+    try:
+        SEAMS.brew, SEAMS.geteuid = "/usr/bin/false", (lambda: 0)
+        want = _stub_app(t)
+        app = t.dir / "Applications" / APP_NAME
+
+        def closed() -> list[str]:
+            """The entries of the app some user cannot read, with their modes."""
+            return [f"{p} {p.stat().st_mode & 0o7777:04o}" for p in [app, *app.rglob("*")]
+                    if p.stat().st_mode & (0o005 if p.is_dir() else 0o004) != (0o005 if p.is_dir() else 0o004)]
+        out = _said(lambda: cmd_install(s, True, want))
+        t.check(f"installed {app} (build {want.build})" in out and not closed(), f"umask 077: {closed()} {out!r}")
+        plist = app / "Contents" / "Info.plist"
+        plist.chmod(0o600)
+        out = _said(lambda: cmd_install(s, False, want))
+        t.check(f"build {want.build}, but {plist} (mode 0600) is not readable by every user" in out
+                and f"would replace {app}" in out, f"a closed Info.plist: {out!r}")
+        out = _said(lambda: cmd_install(s, True, want))
+        t.check(f"installed {app} (build {want.build})" in out and not closed()
+                and "in place -- nothing to do" in _said(lambda: cmd_install(s, True, want)), f"built anew: {closed()} {out!r}")
+    finally:
+        os.umask(mask)
+        SEAMS.apps, SEAMS.osacompile, SEAMS.codesign, SEAMS.geteuid, SEAMS.brew = old
+
+
 def t_install_programs(t: T) -> None:
     """--install with mutool absent where MUTOOL names it (ada, 2026-11-30:
     `/opt/homebrew/bin/mutool: absent`, and --install said only the app's
@@ -4391,7 +4473,7 @@ TESTS: Final = (t_ctrl_c_while_starting, t_no_my_term, t_column_beside_page, t_p
                 t_exit_code_after_close, t_picture_answer_dropped, t_first_early, t_first_taken_over, t_end_unpictures, t_picture_answer_read_key,t_blurry_first_adaptive, t_embed_api, t_pane_why, t_config, t_cli, t_complete, t_moves, t_reorder_cli,
                 t_changes_undo, t_leftovers, t_grid, t_overview_moves, t_overview_typing, t_cli_verbs, t_forget_stale,
                 t_rename, t_trash_cli, t_print, t_changes_rename, t_edit_line,
-                t_split, t_split_cli, t_join_cli, t_embed_spec, t_pane_do, t_install, t_install_programs, t_app_real, t_default)
+                t_split, t_split_cli, t_join_cli, t_embed_spec, t_pane_do, t_install, t_install_shared, t_install_programs, t_app_real, t_default)
 
 
 def run_tests(name_filter: str) -> int:

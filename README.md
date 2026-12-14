@@ -104,9 +104,10 @@ working, as early as possible. Standalone, and as a module other tools embed
   (None after trash), the files made and gone. A host checks `API`.
 - **The app.** `my-pdf --install` says whether mutool and qpdf are there
   (MUTOOL, QPDF) and whether `/Applications/my-pdf.app` is this my-pdf's (its
-  build id), and what it would do; `my-pdf --install go`, as root, first runs
+  build id, every file of it readable by every user), and what it would do;
+  `my-pdf --install go`, as root, first runs
   `brew install` for the missing ones (mupdf-tools, qpdf), then builds the app
-  there: an AppleScript applet (osacompile, signed ad hoc)
+  there, readable by every user whatever root's umask: an AppleScript applet (osacompile, signed ad hoc)
   whose "Open With > my-pdf" -- or a double-click, once it is the default --
   opens an iTerm2 window running this `my-pdf` on the file. The app it
   replaces goes to the Trash; a failed build changes nothing. The first time,
