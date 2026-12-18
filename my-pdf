@@ -735,23 +735,35 @@ def parse_pnm(raw: bytes) -> Pixels:
     return Pixels(w, h, ch, data)
 
 
-_DARK: Final = bytes(1 if v < 180 else 0 for v in range(256))     # a pixel darker than 180: something is printed
+_DARK: Final = bytes(1 if v < 180 else 0 for v in range(256))     # a channel below 180: something is printed
+
+
+def _printed(row: bytes, channels: int, step: int) -> bytes:
+    """ROW's every STEP-th pixel as 1 (printed: any channel below 180 -- a
+    yellow or cyan header too, which is light in green) or 0 (blank)."""
+    if channels == 1:
+        return row[::step].translate(_DARK)
+    stride = channels * step
+    n = len(row[::stride])
+    ink = 0
+    for c in range(channels):
+        ink |= int.from_bytes(row[c::stride].translate(_DARK), "big")
+    return ink.to_bytes(n, "big")
 
 
 def content_box(px: Pixels) -> tuple[float, float, float, float]:
     """Where the page has something on it: (left, top, right, bottom) as parts
     of its width and height, 1% around it. A row counts once 3 of its
-    sampled pixels are dark, and the side edges are each the third row's --
-    a speck of dust alone moves no edge. The whole page when nothing is
-    printed. In C-speed slices: one byte in STEP per row and column."""
+    sampled pixels are printed (_printed), and the side edges are each the
+    third row's -- a speck of dust alone moves no edge. The whole page when
+    nothing is printed. In C-speed slices: one pixel in STEP per row and column."""
     step = max(1, px.width // 500)
     rs = px.width * px.channels
     rows: list[int] = []
     firsts: list[int] = []
     lasts: list[int] = []
     for y in range(0, px.height, step):
-        row = px.data[y * rs:(y + 1) * rs]
-        line = (row if px.channels == 1 else row[1::3])[::step].translate(_DARK)
+        line = _printed(px.data[y * rs:(y + 1) * rs], px.channels, step)
         if line.count(1) >= 3:
             rows.append(y)
             firsts.append(line.find(1) * step)
@@ -3028,6 +3040,23 @@ def t_pnm_and_box(t: T) -> None:
         t.check(e.code == "011", e.code)
 
 
+def t_box_coloured_header(t: T) -> None:
+    """A coloured header counts as printed: above a black body, a yellow
+    (255,255,0), a cyan (0,255,255) and a sky-blue (60,200,240) band -- each
+    light in green -- moves the page's top up to it; a white page with a
+    pale tint (235,235,250) is still nothing printed."""
+    w = h = 200
+    for colour in (b"\xff\xff\x00", b"\x00\xff\xff", b"\x3c\xc8\xf0"):
+        px = bytearray(b"\xff" * (w * h * 3))
+        for y in range(w):
+            for x in range(50, 150):
+                if 10 <= y < 20 or 50 <= y < 150:
+                    px[(y * w + x) * 3:(y * w + x) * 3 + 3] = colour if y < 20 else b"\0\0\0"
+        top = content_box(Pixels(w, h, 3, bytes(px)))[1]
+        t.check(abs(top - 0.04) < 0.011, f"{colour.hex()}: top {top}")
+    t.check(content_box(Pixels(w, h, 3, b"\xeb\xeb\xfa" * (w * h))) == (0.0, 0.0, 1.0, 1.0), "a pale tint: nothing printed")
+
+
 def t_png_valid(t: T) -> None:
     """The PNG written decodes back to the same pixels: its chunks and CRCs
     right, every row with filter 0 -- RGB, and a crop's."""
@@ -4468,7 +4497,7 @@ def t_default(t: T) -> None:
         SEAMS.apps, SEAMS.lsregister, SEAMS.geteuid, SEAMS.ls_get, SEAMS.ls_set = old
 
 
-TESTS: Final = (t_ctrl_c_while_starting, t_no_my_term, t_column_beside_page, t_pnm_and_box, t_png_valid, t_draw_in_memory, t_page_keys,
+TESTS: Final = (t_ctrl_c_while_starting, t_no_my_term, t_column_beside_page, t_pnm_and_box, t_box_coloured_header, t_png_valid, t_draw_in_memory, t_page_keys,
                 t_picture_box_shape, t_column_kept, t_scroll_redraws, t_wait_draws_sharp,
                 t_exit_code_after_close, t_picture_answer_dropped, t_first_early, t_first_taken_over, t_end_unpictures, t_picture_answer_read_key,t_blurry_first_adaptive, t_embed_api, t_pane_why, t_config, t_cli, t_complete, t_moves, t_reorder_cli,
                 t_changes_undo, t_leftovers, t_grid, t_overview_moves, t_overview_typing, t_cli_verbs, t_forget_stale,
