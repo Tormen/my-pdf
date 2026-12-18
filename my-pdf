@@ -184,7 +184,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Mapping, NoReturn, Protocol, Sequence
 
 if TYPE_CHECKING:
-    from my_term import Terminal
+    from my_term import Prompt, Terminal
 
 SCRIPT_NAME: Final = "my-pdf"
 SCRIPT_VERSION: Final = "0.6"
@@ -1902,13 +1902,23 @@ class Pane:
         the host reads itself. A host calls it once, before its first key."""
         self.on = embed(spec, own)
 
-    def keys(self) -> str:
-        """The functions on, as a key line: `[g]rid [r]ename [T]rash ...`."""
-        def label(cascade: str, fn: str) -> str:
-            word = LABELS[fn]
-            return word.replace(cascade, f"[{cascade}]", 1) if len(cascade) == 1 and cascade in word else f"[{cascade}] {word}"
+    def key_prompt(self, stdout: io.StringIO, width: int) -> "Prompt":
+        """The viewer's key line and its reader, my_term's Prompt: the page
+        keys, each function on its one key (functions), u and q -- the house's
+        own labels for those two. Its line is drawn into STDOUT, WIDTH
+        columns wide, for the host to place; its keys come back as my_term's
+        signs (page_key turns a page key into PAGE_KEYS')."""
+        import my_term
         by_fn = {fn: c for c, fn in self.on.items()}
-        return " ".join(label(by_fn[fn], fn) for fn in FUNCTIONS if fn in by_fn)
+        if any(len(c) != 1 for c in by_fn.values()):
+            raise ValueError("the viewer's functions each take one key")
+        pages = (my_term.KEY_PGDN, my_term.KEY_PGUP)
+        arrows = ("\u2191", "\u2193", "\u2192", "\u2190")
+        zoom = ("+", "=", "-", "0")
+        labels = {**dict.fromkeys(pages, "page"), **dict.fromkeys(arrows, "pan"), **dict.fromkeys(zoom, "zoom"),
+                  **{by_fn[fn]: LABELS[fn] for fn in FUNCTIONS if fn in by_fn}}
+        keys = (*pages, *arrows, *zoom, *(by_fn[fn] for fn in FUNCTIONS if fn in by_fn), "u", "q")
+        return my_term.Prompt(keys, labels, stdout=stdout, width=width)
 
     def do(self, k: str, fd: int, put: Callable[[str], None]) -> Did | None:
         """K, a function's key (functions) -- a cascade's first: its next
@@ -1926,10 +1936,8 @@ class Pane:
                     return None
                 self.put("\a")
                 return Did("", self.pdf)
-            put(f"{typed} then: " + "  ".join(f"[{c[len(typed):]}] {LABELS[self.on[c]]}" for c in nxt) + "   (Esc: none)")
-            self.wait(fd)
-            k2 = read_key(fd)
-            if k2 == "\x1b":
+            k2 = self._next_key(typed, nxt, fd, put)
+            if k2 is None:
                 return Did("", self.pdf)
             typed += k2
         if self.pdf is None:
@@ -1951,6 +1959,30 @@ class Pane:
         if did.pdf is not None:
             self.show(did.pdf, self.page)
         return did
+
+    def _next_key(self, typed: str, cascades: Sequence[str], fd: int, put: Callable[[str], None]) -> str | None:
+        """A cascade's next key after TYPED, one of CASCADES' next characters,
+        asked as a submenu (Esc: back) and read from FD while the page is kept
+        current: the key, None for Esc or the end of the input. PUT says the
+        line."""
+        import my_term
+        line = io.StringIO()
+        who: dict[str, list[str]] = {}
+        for c in cascades:
+            who.setdefault(c[len(typed)], []).append(c)
+        labels = {k: LABELS[self.on[cs[0]]] if len(cs) == 1 and len(cs[0]) == len(typed) + 1 else "more" for k, cs in who.items()}
+        ask = my_term.Prompt(tuple(who), labels, open(fd, "r", closefd=False), line, submenu=True)
+        ask.draw()
+        put(f"{typed} then: " + line.getvalue())
+        try:
+            while True:
+                key = ask.read(draw=False, wake=self.drawings.wake_r)
+                if key == my_term.KEY_WAKE:
+                    self.refresh()
+                    continue
+                return None if key == my_term.KEY_ESC else key
+        except EOFError:
+            return None
 
     def _rename(self, fd: int, put: Callable[[str], None], pdf: Path) -> Did:
         new = edit_line(fd, put, "rename to: ", pdf.name, path_choices)
@@ -2207,9 +2239,16 @@ class Pane:
 
 # --- 6. the viewer, the command line, main --------------------------------------
 
-VIEW_KEYS: Final = "[PgDn/PgUp] page  [+ - 0] zoom  [arrows] pan"     # then the functions' keys (Pane.keys), then VIEW_END
-VIEW_END: Final = "[u]ndo [q]uit > "
 OVERVIEW_KEYS: Final = "a move -- p9a5, p8b3, p9-11a5 -- then Enter; [PgDn/PgUp] more pages, [u]ndo, Enter or Esc back"
+
+
+def page_key(sign: str) -> str:
+    """SIGN, a key as my_term's Prompt returns it: a page key's sign (PgDn
+    ⇟, the arrows ↑ ↓ → ←) as the PAGE_KEYS string Pane.act takes -- as
+    my-docs maps them -- any other key as it is."""
+    import my_term
+    return {my_term.KEY_PGDN: PAGE_DOWN, my_term.KEY_PGUP: PAGE_UP,
+            "\u2191": "\x1b[A", "\u2193": "\x1b[B", "\u2192": "\x1b[C", "\u2190": "\x1b[D"}.get(sign, sign)
 
 
 CONTROL_STRINGS: Final = "_P]^X"        # after ESC: APC, DCS, OSC, PM, SOS -- what a terminal says itself, up to ESC \
@@ -2439,7 +2478,7 @@ def view(s: Settings, pdf: Path, start_overview: bool = False) -> int:
         OUT.note(f"    > Quick Look shows {pdf}: {why}")
         subprocess.run([SEAMS.qlmanage, "-p", str(pdf)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return 0
-    import select
+    import my_term
     import termios
     import tty
     fd = sys.stdin.fileno()
@@ -2448,6 +2487,12 @@ def view(s: Settings, pdf: Path, start_overview: bool = False) -> int:
     signal.signal(signal.SIGWINCH, lambda _n, _f: resized.__setitem__(0, True))
     phase(f"viewing {pdf}")
     pane.functions("all", ("q", "u", "\x04"))
+    line = io.StringIO()
+    prompt = pane.key_prompt(line, 80)
+
+    def was_resized() -> bool:
+        gone, resized[0] = resized[0], False
+        return gone
     said: list[str] = []
     col = pane.column(sys.stderr)
     note_row = [6]                               # the row under the keys where a note and an edit line go
@@ -2467,27 +2512,31 @@ def view(s: Settings, pdf: Path, start_overview: bool = False) -> int:
             state = (pane.page, pane.z, pane.pages)
             if state != shown:
                 shown = state
+                prompt.width = max(20, SEAMS.screen_size()[0] - pane.at.x0 + 1)
+                line.seek(0)
+                line.truncate()
+                prompt.draw()
                 col.write(f"\x1b[1;{pane.at.x0}H\x1b[K{pdf.name}\n\x1b[K"
                           f"page {pane.page}/{pane.pages or '?'}   zoom {pane.z:.1f}x\n\x1b[K"
                           + (f"    > first picture {pane.first_ms:.0f} ms" if OUT.vrb else "") + "\n\x1b[K"
-                          + VIEW_KEYS + "\n\x1b[K" + pane.keys() + "\n\x1b[K" + VIEW_END)
+                          + line.getvalue().replace("\n", "\n\x1b[K"))
                 note_row[0] = pane.at.row + 2
                 col.write(f"\x1b7\x1b[{note_row[0]};{pane.at.x0}H\x1b[K{note}\x1b8")
                 sys.stderr.flush()
                 TIMES.setdefault("screen", time.monotonic())
-            ready = select.select([fd, pane.drawings.wake_r], [], [], 0.5)[0]
-            if resized[0]:
-                resized[0] = False
+            try:
+                key = prompt.read(wait=0.5, draw=False, resized=was_resized, wake=pane.drawings.wake_r)
+            except EOFError:                     # Ctrl-D, or the input ended
+                return 0
+            if key == my_term.KEY_RESIZED:
                 pane.show(pdf, pane.page)
                 shown = (-1, -1.0, -1)
                 continue
             pane.refresh()
-            if fd not in ready:
+            if key is None or key == my_term.KEY_WAKE:
                 continue
-            k = read_key(fd)
-            if not k:
-                continue
-            if k in ("q", "\x04"):
+            k = page_key(key)
+            if k == "q":
                 return 0
             did = pane.undo() if k == "u" else pane.do(k, fd, put)
             if did is None:
@@ -4190,11 +4239,40 @@ def t_embed_spec(t: T) -> None:
         t.check(_code(lambda: embed(spec, own)) == code, f"{spec!r} {own}: {_code(lambda: embed(spec, own))}, not {code}")
     pane = Pane(DEFAULTS)
     pane.functions("all", ("q", "u"))
-    keys = pane.keys()
     t.check("o" not in pane.on and "s" not in pane.on, f"the house's ok and skip left free: {sorted(pane.on)}")
-    pane.functions("e-split,append")
-    t.check(keys == "[g]rid [r]ename [T]rash [x] split here [a]ppend [p]repend [P]rint"
-            and pane.keys() == "[ex] split here [ea] append", f"{keys!r} {pane.keys()!r}")
+
+
+def t_view_keys(t: T) -> None:
+    """The viewer's key line and reader are my_term's Prompt: the line is
+    drawn from the house table -- u and q with its labels, the page keys
+    grouped, each function on its key -- and a key comes back as a sign
+    page_key turns into what Pane.act takes. A viewer whose Prompt offered
+    more or fewer keys than its pane has would draw a lie."""
+    my_term_file()
+    pane = Pane(DEFAULTS)
+    pane.functions("all", ("q", "u"))
+    line = io.StringIO()
+    pane.key_prompt(line, 200).draw()
+    want = ("[\u21df \u21de] page [\u2191 \u2193 \u2192 \u2190] pan [+ = - 0] zoom [g]rid [r]ename [T]rash [x] split here "
+            "[a]ppend [p]repend [P]rint [u]ndo [q]uit: ")
+    t.check(line.getvalue() == want, f"{line.getvalue()!r}")
+    keys = {}
+    for sign in ("\u21df", "\u21de", "\u2191", "\u2193", "\u2192", "\u2190", "+", "g", "u", "q"):
+        keys[sign] = page_key(sign)
+    t.check(keys == {"\u21df": PAGE_DOWN, "\u21de": PAGE_UP, "\u2191": "\x1b[A", "\u2193": "\x1b[B", "\u2192": "\x1b[C",
+                     "\u2190": "\x1b[D", "+": "+", "g": "g", "u": "u", "q": "q"} and all(
+        k in PAGE_KEYS for k in (PAGE_DOWN, PAGE_UP, "\x1b[A", "\x1b[D")), f"{keys}")
+    pane.functions("trash")
+    line = io.StringIO()
+    pane.key_prompt(line, 200).draw()
+    t.check("[g]rid" not in line.getvalue() and "[T]rash" in line.getvalue(), f"only the functions on: {line.getvalue()!r}")
+    pane.functions("e-split")
+    try:
+        pane.key_prompt(io.StringIO(), 80)
+        refused = False
+    except ValueError:
+        refused = True
+    t.check(refused, "a cascade is no viewer key")
 
 
 def t_pane_do(t: T) -> None:
@@ -4203,6 +4281,7 @@ def t_pane_do(t: T) -> None:
     then a file's name appends it; u takes each back, newest first -- the
     files as they were, nothing left beside them; a cascade's first key
     waits for its next; a key no function has: None."""
+    my_term_file()
     st = _stub_mutool(t)
     s = dataclasses.replace(_stub_qpdf(t, pages=9), mutool=st.mutool)
     pdf, other = t.dir / "x.pdf", t.dir / "o.pdf"
@@ -4226,7 +4305,7 @@ def t_pane_do(t: T) -> None:
             u = pane.undo()
             got.append(f"{u.said if u else None} | {pdf.read_bytes()!r} {other.read_bytes()!r}")
             pane.functions("e-split")
-            os.write(w, b"s\x1b")
+            os.write(w, b"s\n\x1b\n")             # s is no next key: refused; Esc: none
             d = pane.do("e", r, lambda _x: None)
             got.append(f"{d.said if d else None!r}")
             got.append(f"{pane.do('x', r, lambda _x: None)}")
@@ -4499,7 +4578,7 @@ def t_default(t: T) -> None:
 
 TESTS: Final = (t_ctrl_c_while_starting, t_no_my_term, t_column_beside_page, t_pnm_and_box, t_box_coloured_header, t_png_valid, t_draw_in_memory, t_page_keys,
                 t_picture_box_shape, t_column_kept, t_scroll_redraws, t_wait_draws_sharp,
-                t_exit_code_after_close, t_picture_answer_dropped, t_first_early, t_first_taken_over, t_end_unpictures, t_picture_answer_read_key,t_blurry_first_adaptive, t_embed_api, t_pane_why, t_config, t_cli, t_complete, t_moves, t_reorder_cli,
+                t_exit_code_after_close, t_picture_answer_dropped, t_first_early, t_first_taken_over, t_end_unpictures, t_picture_answer_read_key,t_blurry_first_adaptive, t_embed_api, t_view_keys, t_pane_why, t_config, t_cli, t_complete, t_moves, t_reorder_cli,
                 t_changes_undo, t_leftovers, t_grid, t_overview_moves, t_overview_typing, t_cli_verbs, t_forget_stale,
                 t_rename, t_trash_cli, t_print, t_changes_rename, t_edit_line,
                 t_split, t_split_cli, t_join_cli, t_embed_spec, t_pane_do, t_install, t_install_shared, t_install_programs, t_app_real, t_default)
