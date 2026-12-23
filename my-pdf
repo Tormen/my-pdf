@@ -2605,7 +2605,8 @@ VIEWER KEYS  PageDown PageUp  the next / previous page (Fn+Down, Fn+Up)
 
 OPTIONS  -Q quiet  -V verbose (the first picture's time)  -D debug (the first screen's timing)
          --config <FILE>  -h help
-ADMIN    --create-config [<FILE>]  --version  --run-tests [<FILTER>]
+ADMIN    --create-config [<FILE>]  --version
+         --run-tests [<FILTER> | --list | --titles <FILE>]
          --install [go]   mutool and qpdf (brew install mupdf-tools qpdf), then
                           {SEAMS.apps}/{APP_NAME}: a PDF opened with it shows in an
                           iTerm2 window; without go only what it would do; go: as root
@@ -2718,7 +2719,7 @@ def parse_cli(argv: Sequence[str]) -> Cli:
             return c
         elif a == "--run-tests":
             c.command = "tests"
-            c.words = list(it)[:1]
+            c.words = list(it)
             return c
         elif key == "--create-config":
             c.command = "create-config"
@@ -2755,6 +2756,8 @@ def complete(words: Sequence[str]) -> list[str]:
     after a verb, any word after append, prepend, trash -- and, as the first
     word, the verbs."""
     cur = words[-1] if words else ""
+    if list(words[-2:-1]) == ["--run-tests"]:
+        return [o for o in ("--list", "--titles") if o.startswith(cur)]
     if cur.startswith("-"):
         return [o for o in ("-Q", "-V", "-D", "--config", "--help", "--version", "--create-config", "--run-tests",
                             "--install", "--default", "--no-default") if o.startswith(cur)]
@@ -2851,7 +2854,7 @@ def run(argv: Sequence[str]) -> int:
         OUT.result(version_line())
         return 0
     if c.command == "tests":
-        return run_tests(c.words[0] if c.words else "")
+        return run_tests(c.words)
     if c.command == "create-config":
         return create_config(c.words[0] if c.words else None)
     if c.command == "diag":
@@ -3743,6 +3746,8 @@ def t_complete(t: T) -> None:
         os.chdir(here)
     t.check("a.pdf" in got and "sub/" in got and "b.txt" not in got and "diag" in got, f"{got}")
     t.check(complete(["--ver"]) == ["--version"], f"{complete(['--ver'])}")
+    t.check(complete(["--run-tests", ""]) == ["--list", "--titles"] and complete(["--run-tests", "--t"]) == ["--titles"],
+            f"{complete(['--run-tests', ''])}")
     t.check(complete(["--install", ""]) == ["go"] and complete(["--inst"]) == ["--install"], f"{complete(['--install', ''])}")
     t.check(complete(["x.pdf", ""]) == [v for v in VERBS if v != "diag"] and complete(["x.pdf", "sp"]) == ["split"],
             f"{complete(['x.pdf', ''])}")
@@ -4576,23 +4581,109 @@ def t_default(t: T) -> None:
         SEAMS.apps, SEAMS.lsregister, SEAMS.geteuid, SEAMS.ls_get, SEAMS.ls_set = old
 
 
+def t_suite_guard(t: T) -> None:
+    """Static guard (the suite: runs on every gated commit): every top-level
+    def t_* is listed once in TESTS, every title is unique, and the file parses
+    as Python 3.9."""
+    import ast
+    src = Path(os.path.realpath(__file__)).read_text(encoding="utf-8")
+    tree = ast.parse(src, feature_version=(3, 9))
+    defs = {n.name for n in tree.body if isinstance(n, ast.FunctionDef) and re.fullmatch(r"t_[a-z0-9_]+", n.name)}
+    listed = [f.__name__ for f in TESTS]
+    t.check(defs == set(listed) and len(listed) == len(set(listed)),
+            f"def t_* vs TESTS: diff {sorted(defs ^ set(listed))}, dups {len(listed) - len(set(listed))}")
+    titles = [test_title(f) for f in TESTS]
+    t.check(len(titles) == len(set(titles)), f"duplicate test titles: {len(titles) - len(set(titles))}")
+
+
+def t_run_tests_titles(t: T) -> None:
+    """The two calls my-rollout's commit gate runs my-pdf by (run_tests):
+    `--run-tests --list` prints each test's title and function in TESTS' order;
+    `--run-tests --titles FILE` runs EXACTLY FILE's titles -- t_cli, never
+    t_cli_verbs or t_split_cli; a static title by its whole title -- and an
+    unknown title is said and fails the run while the known ones run. An empty
+    FILE is 1..0, rc 0. Bad invocations fail with ERROR 045-048."""
+    rc, out, _ = t.run(["--run-tests", "--list"])
+    want_list = [f"{test_title(f)}\t{f.__name__}" for f in TESTS]
+    t.check(rc == 0 and out.splitlines() == want_list
+            and "the suite: t_suite_guard\tt_suite_guard" in out.splitlines()
+            and len({x.split("\t")[0] for x in out.splitlines()}) == len(TESTS),
+            f"--list: rc {rc} {out[:300]!r}")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("MY_PDF_")}
+
+    def titles(text: str) -> tuple[int, list[str], str]:
+        (t.dir / "titles").write_text(text, encoding="utf-8")
+        r = subprocess.run([sys.executable, "-I", "-S", os.path.realpath(__file__), "--run-tests", "--titles",
+                            str(t.dir / "titles")], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           env=env, timeout=300)
+        return r.returncode, [x for x in r.stdout.splitlines() if not x.startswith("#")], r.stderr
+    rc, lines, errs = titles("t_cli\nthe suite: t_suite_guard\nt_no_such_test\nt_cli\n")
+    t.check(rc == 1 and lines == ["1..2", "ok 1 - t_cli", "ok 2 - the suite: t_suite_guard",
+                                  " >>> --titles: 1 title(s) name no test of the run list -- 't_no_such_test'"],
+            f"--titles: rc {rc} {lines} {errs[-300:]}")
+    rc, lines, errs = titles("")
+    t.check(rc == 0 and lines == ["1..0"], f"--titles empty: rc {rc} {lines} {errs[-300:]}")
+    for argv, code in ((["--run-tests", "--list", "extra"], "045"),
+                       (["--run-tests", "--titles"], "046"),
+                       (["--run-tests", "--titles", str(t.dir / "missing")], "047"),
+                       (["--run-tests", "a", "b"], "048")):
+        rc, _, errs = t.run(argv)
+        t.check(rc == 2 and f"ERROR {code}" in errs, f"{argv}: rc {rc} {errs!r}")
+
+
+SUITE_TESTS: Final = (t_suite_guard,)
+
+
+def test_title(test: Callable[[T], None]) -> str:
+    """TEST's title in the run list and on its TAP line: its function's name --
+    after "the suite: " for one of SUITE_TESTS -- so a FILTER naming the function
+    still finds it."""
+    return ("the suite: " if test in SUITE_TESTS else "") + test.__name__
+
+
 TESTS: Final = (t_ctrl_c_while_starting, t_no_my_term, t_column_beside_page, t_pnm_and_box, t_box_coloured_header, t_png_valid, t_draw_in_memory, t_page_keys,
                 t_picture_box_shape, t_column_kept, t_scroll_redraws, t_wait_draws_sharp,
                 t_exit_code_after_close, t_picture_answer_dropped, t_first_early, t_first_taken_over, t_end_unpictures, t_picture_answer_read_key,t_blurry_first_adaptive, t_embed_api, t_view_keys, t_pane_why, t_config, t_cli, t_complete, t_moves, t_reorder_cli,
                 t_changes_undo, t_leftovers, t_grid, t_overview_moves, t_overview_typing, t_cli_verbs, t_forget_stale,
                 t_rename, t_trash_cli, t_print, t_changes_rename, t_edit_line,
-                t_split, t_split_cli, t_join_cli, t_embed_spec, t_pane_do, t_install, t_install_shared, t_install_programs, t_app_real, t_default)
+                t_split, t_split_cli, t_join_cli, t_embed_spec, t_pane_do, t_install, t_install_shared, t_install_programs, t_app_real, t_default,
+                t_suite_guard, t_run_tests_titles)
 
 
-def run_tests(name_filter: str) -> int:
-    """The tests whose name holds NAME_FILTER, in TAP: the plan first, then a line per test as it ends."""
+def run_tests(args: Sequence[str]) -> int:
+    """`--run-tests [FILTER]`: the tests whose title holds FILTER, all without it.
+    `--run-tests --list`: the run list, "<title> TAB <its function>" a line, in its
+    order -- nothing runs. `--run-tests --titles FILE`: exactly the tests whose
+    titles FILE lists, one a line, in FILE's order; an unknown title is said and
+    fails the run."""
     import tempfile
     defined = {n for n in globals() if re.fullmatch(r"t_[a-z0-9_]+", n)}
     listed = {f.__name__ for f in TESTS}
     if defined != listed:
         print(f"Bail out! test functions and TESTS differ: {sorted(defined ^ listed)}")
         return 1
-    chosen = [f for f in TESTS if name_filter in f.__name__]
+    unknown: list[str] = []
+    if args[:1] == ["--list"]:
+        if len(args) > 1:
+            err("045", f"--run-tests --list takes no argument, got {len(args) - 1}")
+        sys.stdout.write("".join(f"{test_title(f)}\t{f.__name__}\n" for f in TESTS))
+        return 0
+    if args[:1] == ["--titles"]:
+        if len(args) != 2:
+            err("046", f"--run-tests --titles takes one FILE of test titles, got {len(args) - 1}")
+        try:
+            with open(args[1], encoding="utf-8", errors="replace") as fh:
+                want = [ln.rstrip("\n") for ln in fh if ln.strip()]
+        except OSError as e:
+            err("047", f"--run-tests --titles: {args[1]} cannot be read ({e.strerror}) -- name a file of test "
+                       f"titles, one a line")
+        by_title = {test_title(f): f for f in TESTS}
+        unknown = [x for x in want if x not in by_title]
+        chosen = [by_title[x] for x in dict.fromkeys(want) if x in by_title]
+    else:
+        if len(args) > 1:
+            err("048", f"--run-tests takes at most one FILTER, got {len(args)}")
+        chosen = [f for f in TESTS if (args[0] if args else "") in test_title(f)]
     print(f"1..{len(chosen)}", flush=True)
     bad, home = 0, os.getcwd()
     os.environ.pop("MY_PDF_CONFIG", None)
@@ -4608,11 +4699,14 @@ def run_tests(name_filter: str) -> int:
             finally:
                 os.chdir(home)
                 OUT.__init__()
-        print(f"{'not ok' if t.bad else 'ok'} {k} - {test.__name__}", flush=True)
+        print(f"{'not ok' if t.bad else 'ok'} {k} - {test_title(test)}", flush=True)
         for b in t.bad:
             print(f"#   {b}")
         bad += bool(t.bad)
-    return 1 if bad else 0
+    if unknown:      # a gate never passes on a test it did not run
+        print(f" >>> --titles: {len(unknown)} title(s) name no test of the run list -- "
+              f"{'; '.join(repr(x) for x in unknown[:3])}")
+    return 1 if bad or unknown else 0
 
 
 if __name__ == "__main__":

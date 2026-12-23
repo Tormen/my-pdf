@@ -1,0 +1,11 @@
+# my-rollout's commit gate: a test tied to a definition it depends on without naming it
+# <definition> TAB <test title> TAB <the case> -- my-rollout's README, "The commit gate"
+launcher	t_ctrl_c_while_starting	starts my-pdf as a program: top-level lines outside every definition run first
+launcher	t_no_my_term	loads my-pdf as a module: top-level lines outside every definition run first
+launcher	t_picture_answer_dropped	starts my-pdf as a program: top-level lines outside every definition run first
+launcher	t_first_early	starts my-pdf as a program: top-level lines outside every definition run first
+launcher	t_run_tests_titles	starts my-pdf as a program: top-level lines outside every definition run first
+main	t_cli	main's exit codes and error formatting
+run	t_cli	dispatch: -h, --version, unknown option, view
+run	t_cli_verbs	dispatch: reorder, split, append, prepend, rename, trash, print
+run	t_run_tests_titles	dispatch: --run-tests --list and --titles

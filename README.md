@@ -122,10 +122,11 @@ working, as early as possible. Standalone, and as a module other tools embed
   this order: `$MY_PDF_CONFIG`, `--config`, CONFIG_SEARCH_DIR (a key of
   `/LINKS/default/site.conf`, where that file exists), `~/.my-pdf.conf`,
   `/etc`, `/usr/local/etc`.
-- **Tests.** `my-pdf --run-tests [<filter>]` (TAP); mutool, qpdf, the
-  terminal and LaunchServices are stand-ins; on a Mac one test builds the app
-  for real, into a temp folder. What a terminal draws, and how fast, only a
-  live run shows.
+- **Tests.** `my-pdf --run-tests [<filter>]` (TAP; `--list` prints the run list
+  `<title> TAB <function>`, `--titles <FILE>` runs exactly FILE's titles for
+  `my-rollout gate`); mutool, qpdf, the terminal and LaunchServices are stand-ins;
+  on a Mac one test builds the app for real, into a temp folder. What a terminal
+  draws, and how fast, only a live run shows.
 - **Needs** macOS and its `python3` (3.9 or later); MuPDF's `mutool` and qpdf
   (`brew install mupdf-tools qpdf` -- found in `/opt/homebrew/bin`, an Apple
   silicon Mac's; elsewhere set MUTOOL and QPDF); a `trash` command on PATH (a
