@@ -174,6 +174,7 @@ _first: Started | None = None    # start_first's drawing, until draw() takes it 
 if __name__ == "__main__":
     _first = start_first(sys.argv[1:])
 
+import contextlib
 import dataclasses
 import io
 import re
@@ -181,7 +182,7 @@ import subprocess
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Mapping, NoReturn, Protocol, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Generator, Mapping, NoReturn, Protocol, Sequence, TextIO
 
 if TYPE_CHECKING:
     from my_term import Prompt, Terminal
@@ -266,6 +267,11 @@ TRASH="trash"
 
 ## seconds the print dialog (Preview's) is waited for
 PRINT_TIMEOUT="300"
+
+## what is handed each note written at a key line (w, b) -- a shell command,
+## the note its last argument: the file, the page, the text, the images'
+## paths. Empty: the note is only said when the viewer ends
+NOTE_COMMAND=""
 """
 
 
@@ -281,6 +287,7 @@ class Settings:
     qpdf: str
     trash: str
     print_timeout: int = 300
+    note_command: str = ""             # "": a note is only said
     files: tuple[str, ...] = ()        # the config files read, in order
 
 
@@ -372,7 +379,8 @@ def load_settings(given: str | None) -> Settings:
     return Settings(zoom_step=_number(names, "ZOOM_STEP", where, 1.01), zoom_max=_number(names, "ZOOM_MAX", where, 1.0),
                     pan_step=_number(names, "PAN_STEP", where, 0.01), text_min=int(_number(names, "TEXT_MIN", where, 20)),
                     mutool=names["MUTOOL"], qpdf=names["QPDF"], trash=names["TRASH"],
-                    print_timeout=int(_number(names, "PRINT_TIMEOUT", where, 1)), files=tuple(files))
+                    print_timeout=int(_number(names, "PRINT_TIMEOUT", where, 1)),
+                    note_command=names["NOTE_COMMAND"].strip(), files=tuple(files))
 
 
 # --- 2. the terminal that draws pictures: py/my-term's my_term ----------------
@@ -1264,6 +1272,26 @@ def print_pdf(s: Settings, pdf: Path) -> str:
                f"{(parts[2] if len(parts) == 3 else r.stderr.strip())[:200]}")
 
 
+def notes_folder() -> Path:
+    """Where images pasted into a note are kept: the note names their paths, so they outlive the run."""
+    import tempfile
+    return Path(tempfile.gettempdir()) / f"{SCRIPT_NAME}-notes.{os.getuid()}"
+
+
+def hand_over(s: Settings, text: str) -> str:
+    """The note TEXT given to NOTE_COMMAND, as its last argument: "" when it
+    took it, else why not, with its exit status."""
+    try:
+        r = subprocess.run(["/bin/sh", "-c", s.note_command + ' "$1"', SCRIPT_NAME, text], stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, errors="replace", timeout=60)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        return f"NOTE_COMMAND failed: {getattr(e, 'strerror', None) or e}"
+    if r.returncode == 0:
+        return ""
+    why = (r.stderr.strip() or r.stdout.strip()).splitlines()
+    return f"NOTE_COMMAND failed [{r.returncode}]" + (f": {why[-1][:200]}" if why else "")
+
+
 def cmd_rename(words: Sequence[str]) -> int:
     """`rename <FILE> <NEW>` -- one line, `<file> -> <new>`."""
     if len(words) != 2:
@@ -1837,6 +1865,8 @@ class Pane:
         self.shown_height = 0                 # the drawing on screen now: its height (0: none)
         self.first_ms = 0.0                   # the first picture's time, for -V
         self.changes = Changes(s)             # what the functions changed, for undo; end() trashes the old versions
+        self.keys: TextIO | None = None       # where keys and lines are read (typed)
+        self.notes: list[str] = []            # what was written back at a key line (note), for end() to say
         self.on: dict[str, str] = {}          # the functions on (embed): their keys -> the function; none until functions()
 
     @staticmethod
@@ -1888,9 +1918,10 @@ class Pane:
         """The screen as it was before start(), every picture taken off it
         first (iTerm2 would leave one over the shell's lines); the old
         versions the functions kept for undo to the Trash -- what to say, a
-        line each. The screen comes back even when the Trash fails."""
+        line each, the notes written first. The screen comes back even when
+        the Trash fails."""
         try:
-            return self.changes.end()
+            return self.notes + self.changes.end()
         finally:
             if self.started:
                 self.started = False
@@ -1902,10 +1933,48 @@ class Pane:
         the host reads itself. A host calls it once, before its first key."""
         self.on = embed(spec, own)
 
+    def typed(self, fd: int) -> TextIO:
+        """What is typed at FD, for my_term's prompts and lines: one reader
+        for them all -- a second one on a pipe would miss the lines the first
+        has buffered."""
+        if self.keys is None or self.keys.fileno() != fd:
+            self.keys = open(fd, "r", encoding="utf-8", closefd=False)
+        return self.keys
+
+    def line(self, fd: int, put: Callable[[str], None], prompt: str, value: str,
+             choices: Callable[[str], Sequence[str]]) -> str | None:
+        """An edit line (my_term's) in the column, where PUT writes: VALUE
+        offered after PROMPT, Tab completing from CHOICES, the page kept
+        current meanwhile (wait) -- the line, None for Esc or the input's end."""
+        import my_term
+        put("")                                           # the cursor to the line's place
+        text, how = my_term.line(prompt, value, choices, self.typed(fd), self.column(sys.stderr),
+                                 width=self.at.width, indent=self.at.indent, idle=self.wait)
+        return text if how == "enter" else None
+
+    def note(self, pdf: Path, where: str, fd: int) -> str:
+        """What the person writes back about PDF at a key line (w, b), in
+        my_term's editor on a cleared screen: kept for end() to say and given
+        to NOTE_COMMAND at once -- what to say of it; "" when it was thrown
+        away or left empty. The caller draws its screen anew."""
+        import my_term
+        unpicture(self.term)
+        self.put("\x1b[2J\x1b[H")
+        try:
+            got = my_term.edit(f"{pdf.name}, {where}: your note", str(notes_folder()), stdin=self.typed(fd), stdout=sys.stderr)
+        except (EOFError, KeyboardInterrupt):             # the input ended in it; Ctrl-C cancels it, the note alone
+            return ""
+        if got is None or not (got.text or got.images):
+            return ""
+        text = "\n".join((f"{pdf}, {where}: {got.text}", *(f"image {i}: {p}" for i, p in enumerate(got.images, 1))))
+        failed = hand_over(self.s, text) if self.s.note_command else ""
+        self.notes += [f"note: {text}", *([failed] if failed else [])]
+        return failed or ("your note is sent" if self.s.note_command else "your note is kept: said when the viewer ends")
+
     def key_prompt(self, stdout: io.StringIO, width: int) -> "Prompt":
         """The viewer's key line and its reader, my_term's Prompt: the page
-        keys, each function on its one key (functions), u and q -- the house's
-        own labels for those two. Its line is drawn into STDOUT, WIDTH
+        keys, each function on its one key (functions), u, w, b and q -- the
+        house's own labels for those four. Its line is drawn into STDOUT, WIDTH
         columns wide, for the host to place; its keys come back as my_term's
         signs (page_key turns a page key into PAGE_KEYS')."""
         import my_term
@@ -1917,7 +1986,7 @@ class Pane:
         zoom = ("+", "=", "-", "0")
         labels = {**dict.fromkeys(pages, "page"), **dict.fromkeys(arrows, "pan"), **dict.fromkeys(zoom, "zoom"),
                   **{by_fn[fn]: LABELS[fn] for fn in FUNCTIONS if fn in by_fn}}
-        keys = (*pages, *arrows, *zoom, *(by_fn[fn] for fn in FUNCTIONS if fn in by_fn), "u", "q")
+        keys = (*pages, *arrows, *zoom, *(by_fn[fn] for fn in FUNCTIONS if fn in by_fn), "u", "w", "b", "q")
         return my_term.Prompt(keys, labels, stdout=stdout, width=width)
 
     def do(self, k: str, fd: int, put: Callable[[str], None]) -> Did | None:
@@ -1971,7 +2040,7 @@ class Pane:
         for c in cascades:
             who.setdefault(c[len(typed)], []).append(c)
         labels = {k: LABELS[self.on[cs[0]]] if len(cs) == 1 and len(cs[0]) == len(typed) + 1 else "more" for k, cs in who.items()}
-        ask = my_term.Prompt(tuple(who), labels, open(fd, "r", closefd=False), line, submenu=True)
+        ask = my_term.Prompt(tuple(who), labels, self.typed(fd), line, submenu=True)
         ask.draw()
         put(f"{typed} then: " + line.getvalue())
         try:
@@ -1985,7 +2054,7 @@ class Pane:
             return None
 
     def _rename(self, fd: int, put: Callable[[str], None], pdf: Path) -> Did:
-        new = edit_line(fd, put, "rename to: ", pdf.name, path_choices)
+        new = self.line(fd, put, "rename to: ", pdf.name, path_choices)
         if new is None or not new.strip() or new.strip() == pdf.name:
             return Did("", pdf)
         now = rename_pdf(pdf, new.strip())
@@ -1998,7 +2067,7 @@ class Pane:
         n = self.pages or page_count(self.s, pdf)
         if not n:
             err("070", f"{pdf}: qpdf cannot count its pages -- no PDF?")
-        text = edit_line(fd, put, "split before pages: ", str(self.page) if self.page >= 2 else "", lambda _t: ())
+        text = self.line(fd, put, "split before pages: ", str(self.page) if self.page >= 2 else "", lambda _t: ())
         if text is None or not text.strip():
             return Did("", pdf)
         starts = split_starts(n, [text])
@@ -2025,7 +2094,7 @@ class Pane:
 
     def _join(self, fd: int, put: Callable[[str], None], pdf: Path, before: bool) -> Did:
         verb = "prepend" if before else "append"
-        text = edit_line(fd, put, f"{verb}: ", "", path_choices)
+        text = self.line(fd, put, f"{verb}: ", "", path_choices)
         if text is None or not text.strip():
             return Did("", pdf)
         other = Path(os.path.expanduser(text.strip()))
@@ -2239,9 +2308,6 @@ class Pane:
 
 # --- 6. the viewer, the command line, main --------------------------------------
 
-OVERVIEW_KEYS: Final = "a move -- p9a5, p8b3, p9-11a5 -- then Enter; [PgDn/PgUp] more pages, [u]ndo, Enter or Esc back"
-
-
 def page_key(sign: str) -> str:
     """SIGN, a key as my_term's Prompt returns it: a page key's sign (PgDn
     ⇟, the arrows ↑ ↓ → ←) as the PAGE_KEYS string Pane.act takes -- as
@@ -2249,32 +2315,6 @@ def page_key(sign: str) -> str:
     import my_term
     return {my_term.KEY_PGDN: PAGE_DOWN, my_term.KEY_PGUP: PAGE_UP,
             "\u2191": "\x1b[A", "\u2193": "\x1b[B", "\u2192": "\x1b[C", "\u2190": "\x1b[D"}.get(sign, sign)
-
-
-CONTROL_STRINGS: Final = "_P]^X"        # after ESC: APC, DCS, OSC, PM, SOS -- what a terminal says itself, up to ESC \
-
-
-def read_key(fd: int) -> str:
-    """One key -- an escape sequence whole (an arrow, PageDown) -- from the
-    terminal FD, in cbreak mode already; "q" at the input's end. "" for
-    what the terminal says itself, a control string, read to its end and
-    dropped: iTerm2 answers a picture with ESC _Gi=0;OK ESC \\, and read as
-    keys its = and 0 zoom -- each a new picture, and a new answer."""
-    import select
-    k = os.read(fd, 1).decode("utf-8", "replace")
-    if k != "\x1b":
-        return k or "q"
-    while select.select([fd], [], [], 0.05)[0]:
-        more = os.read(fd, 1).decode("utf-8", "replace")
-        k += more
-        if not more:
-            break
-        if k[1] in CONTROL_STRINGS:
-            if k.endswith("\x1b\\") or (k[1] == "]" and more == "\a"):
-                return ""
-        elif k[1] not in "[O" or (len(k) > 2 and "@" <= more <= "~"):
-            break
-    return k
 
 
 @dataclass(frozen=True)
@@ -2290,7 +2330,7 @@ class Grid:
 
 def grid(n: int, cols: int, rows: int, cell: tuple[float, float]) -> Grid:
     """The largest pages that let all N fit on a COLS x ROWS screen -- the
-    two last rows for the move line; when not even 3-row pages fit them
+    three last rows for the keys and the move line; when not even 3-row pages fit them
     all, 3-row pages and PageDown/PageUp for the rest."""
     avail = max(4, rows - 3)
     ch, cw = cell
@@ -2304,61 +2344,104 @@ def grid(n: int, cols: int, rows: int, cell: tuple[float, float]) -> Grid:
 
 
 def overview(pane: Pane, pdf: Path, fd: int, changes: Changes) -> None:
-    """`o` (or `my-pdf pages`): every page small with its number, as many as
-    fit; a move typed and Enter does it -- the file written in the new
-    order, the overview drawn again numbered anew, the old version kept for
-    `u`. Enter on an empty line, Esc or q goes back. The screen is cleared
-    only when what it shows changes (another set of pages, a new order, a
-    new size); a key rewrites the three text rows, a drawing that arrives
-    draws its own page -- nothing else is drawn again."""
+    """`g` (or `my-pdf pages`): every page small with its number, as many as
+    fit, the keys below them (my_term's Prompt). `p` starts a move, an edit
+    line; Enter does it -- the file written in the new order, the overview
+    drawn again numbered anew, the old version kept for `u`. `w` writes a
+    note and asks again, `b` one and goes back; Esc, Enter or q goes back.
+    The screen is cleared only when what it shows changes (another set of
+    pages, a new order, a new size, a note's editor gone); a key typed
+    rewrites the move line, a drawing that arrives draws its own page."""
+    import my_term
     import select
-    line, said, top = "", "", 0
-    layout: tuple[int, int, int, int] | None = None
+    said, top, text_row = "", 0, 1
+    layout: tuple[int, int, int, int] | None = None      # None: to be drawn anew
+    spots: dict[int, tuple[int, int]] = {}                # page -> its picture's row and column
     drawn_at: dict[int, int] = {}                         # page -> the height of the drawing on screen
+    g = Grid(1, 4, 3, 1)
+    at = ColumnAt()                                       # where the cursor is: the pictures are placed from its row
+    out, keys = Column(sys.stderr, at), io.StringIO()
+    turn = (my_term.KEY_PGDN, my_term.KEY_PGUP)
+    ask = my_term.Prompt((*turn, "p", "u", "w", "b", my_term.KEY_ESC, my_term.KEY_RETURN, "q"),
+                         {**dict.fromkeys(turn, "more pages"), "p": "p9a5, p8b3, p9-11a5: move", my_term.KEY_RETURN: "back"},
+                         pane.typed(fd), keys, quiet=(my_term.KEY_RETURN, "q"))
+
+    def say(text: str) -> None:
+        out.write(f"\x1b7\x1b[{text_row};1H\x1b[K{text[:max(1, at.width - 1)]}\x1b8")
+        out.flush()
+
+    def pictures() -> None:
+        pane.drawings.drain()
+        for p, (y, x) in spots.items():
+            px = pane.drawings.best(pdf, p)
+            if px is not None and px.height > drawn_at.get(p, 0):
+                aspect = g.w * pane.cell[1] / (g.h * pane.cell[0])
+                SEAMS.picture(pane.term, png(frame(px, aspect).part), g.w, g.h, at.row - y, x)
+                drawn_at[p] = px.height
+
+    def wait(typed: int) -> None:
+        while True:
+            pictures()
+            if typed in select.select([typed, pane.drawings.wake_r], [], [])[0]:
+                return
+
+    def refused(key: str) -> None:
+        nonlocal said
+        said = ask.no_key(key)                            # stays until a key is taken
+        pane.put("\a")
+        say(said)
     while True:
         cols, rows, _, _ = SEAMS.screen_size()
         n = pane.pages or page_count(pane.s, pdf)
         pane.pages = n
-        g = grid(n, cols, rows, pane.cell)
-        thumb = max(60, round(g.h * pane.cell[0] * 2))
-        shown = list(range(top + 1, min(n, top + g.per_row * g.rows) + 1))
-        out: list[str] = []
         if layout != (top, n, cols, rows):
-            layout, drawn_at = (top, n, cols, rows), {}
+            layout = (top, n, cols, rows)
+            at.width, at.rows, ask.width = cols - 1, rows, cols - 1       # never the last column
+            keys.seek(0)
+            keys.truncate()
+            ask.draw()
+            lines = keys.getvalue().split("\n")
+            g = grid(n, cols, rows - (len(lines) - 1), pane.cell)
+            text_row = rows - 1                           # a row left under it: a line's end moves nothing up
+            shown = range(top + 1, min(n, top + g.per_row * g.rows) + 1)
+            spots = {p: (1 + i // g.per_row * (g.h + 1), 1 + i % g.per_row * (g.w + 2)) for i, p in enumerate(shown)}
+            drawn_at = {}
             for p in shown:
-                pane.drawings.want(pdf, p, thumb)
-            out.append("\x1b[2J\x1b[H")
-            for i, p in enumerate(shown):
-                r, c = divmod(i, g.per_row)
-                y, x = 1 + r * (g.h + 1), 1 + c * (g.w + 2)
-                label = str(p)
-                out.append(f"\x1b[{y + g.h};{x + max(0, (g.w - len(label)) // 2)}H{label}")
-        more = f"   (pages {shown[0]}-{shown[-1]} of {n})" if shown and len(shown) < n else ""
-        for row, text in ((rows - 2, OVERVIEW_KEYS + more), (rows - 1, said), (rows, f"move> {line}")):
-            out.append(f"\x1b[{row};1H\x1b[K" + text[:max(1, cols - 1)])     # never the last column
-        pane.put("".join(out))
-        aspect = g.w * pane.cell[1] / (g.h * pane.cell[0])
-        for i, p in enumerate(shown):                     # over the text: the cursor is on the move line, the last row
-            px = pane.drawings.best(pdf, p)
-            if px is None or px.height <= drawn_at.get(p, 0):
-                continue
-            r, c = divmod(i, g.per_row)
-            y, x = 1 + r * (g.h + 1), 1 + c * (g.w + 2)
-            SEAMS.picture(pane.term, png(frame(px, aspect).part), g.w, g.h, rows - y, x)
-            drawn_at[p] = px.height
-        k, drawn = "", False
-        while not k and not drawn:
-            ready = select.select([fd, pane.drawings.wake_r], [], [], 0.5)[0]
-            pane.drawings.drain()
-            drawn = pane.drawings.wake_r in ready         # a page drawn: the overview again
-            k = read_key(fd) if fd in ready else ""       # "": no key, and nothing to draw again for
-        if not k:
+                pane.drawings.want(pdf, p, max(60, round(g.h * pane.cell[0] * 2)))
+            pane.put("\x1b[2J\x1b[H" + "".join(
+                f"\x1b[{y + g.h};{x + max(0, (g.w - len(str(p))) // 2)}H{p}" for p, (y, x) in spots.items()))
+            out.write(f"\x1b[{text_row - len(lines)};1H" + "\n".join(lines))
+            if not said and len(shown) < n:
+                said = f"pages {shown[0]}-{shown[-1]} of {n}"
+        say(said)
+        pictures()
+        try:
+            key = ask.read(wait=0.5, draw=False, refused=refused, wake=pane.drawings.wake_r)
+        except EOFError:
+            return
+        if key is None or key == my_term.KEY_WAKE:
             continue
-        if k in ("\r", "\n"):
-            if not line.strip():
+        said = ""
+        if key in (my_term.KEY_ESC, my_term.KEY_RETURN, "q"):
+            return
+        if key in turn:
+            by = g.per_row * g.rows
+            top = min(max(0, n - 1), top + by) if key == my_term.KEY_PGDN else max(0, top - by)
+        elif key in ("w", "b"):
+            said, layout = pane.note(pdf, "the grid of its pages", fd), None
+            if said and key == "b":
                 return
+        elif key == "p":
+            keys_at = (at.row, at.col)
+            out.write(f"\x1b[{text_row};1H\x1b[K")
+            words, how = my_term.line("move: ", "p", (), pane.typed(fd), out, width=at.width, indent=at.indent, idle=wait)
+            if at.scrolled:                               # a line of several rows moved the pages up
+                at.scrolled, layout = 0, None
+            out.write(f"\x1b[{keys_at[0]};{keys_at[1] + 1}H")
+            if how != "enter" or words.strip() in ("", "p"):
+                continue
             try:
-                order = reordered(n, [parse_move(w) for w in line.split()])
+                order = reordered(n, [parse_move(w) for w in words.split()])
                 if order == list(range(1, n + 1)):
                     said = "already in that order -- nothing written"
                 else:
@@ -2368,10 +2451,7 @@ def overview(pane: Pane, pdf: Path, fd: int, changes: Changes) -> None:
                     said = f"pages {' '.join(map(str, order))} -- written; u takes it back"
             except PdfError as e:
                 said = f"refused: {e.text}"
-            line = ""
-        elif k in ("\x1b", "q") and not line:
-            return
-        elif k == "u" and not line:
+        elif key == "u":
             last = changes.kept[-1] if changes.kept else None
             if last is None or last.show != pdf or pdf not in last.made:
                 said = "nothing to take back here -- u in the viewer takes back the rest"
@@ -2385,16 +2465,6 @@ def overview(pane: Pane, pdf: Path, fd: int, changes: Changes) -> None:
                     said = "the last change taken back"
                 except PdfError as e:
                     said = f"refused: {e.text}"
-        elif k == PAGE_DOWN:
-            top = min(max(0, n - 1), top + g.per_row * g.rows)
-        elif k == PAGE_UP:
-            top = max(0, top - g.per_row * g.rows)
-        elif k in ("\x7f", "\x08"):
-            line = line[:-1]
-        elif k == "\x1b":
-            line = ""
-        elif len(k) == 1 and k.isprintable():
-            line += k
 
 
 def path_choices(text: str) -> list[str]:
@@ -2414,55 +2484,6 @@ def path_choices(text: str) -> list[str]:
     return got
 
 
-def common_start(words: Sequence[str]) -> str:
-    """The longest start all WORDS share -- "" for none. (os.path.commonprefix
-    did this for strings; Python 3.15 deprecates it, and its warning lands on the screen.)"""
-    if not words:
-        return ""
-    lo, hi = min(words), max(words)             # the two that differ first, in sort order
-    n = 0
-    while n < len(lo) and lo[n] == hi[n]:
-        n += 1
-    return lo[:n]
-
-
-def edit_line(fd: int, put: Callable[[str], None], prompt: str, value: str,
-              choices: Callable[[str], Sequence[str]]) -> str | None:
-    """A line edited at the end: VALUE shown after PROMPT (PUT draws the
-    line from its start), a key a character, Backspace, Tab as a shell's --
-    as far as the matching CHOICES agree, a second Tab where nothing more is
-    common lists them (the line drawn again under them) -- Enter takes it,
-    Esc gives None."""
-    line, tabbed = value, False
-    put(prompt + line)
-    while True:
-        k = read_key(fd)
-        if not k:
-            continue
-        twice, tabbed = tabbed and k == "\t", k == "\t"
-        if k in ("\r", "\n"):
-            return line
-        if k in ("\x1b", "\x04"):
-            return None
-        if k == "\t":
-            found = [c for c in choices(line) if c.startswith(line)]
-            common = common_start(found) if found else line
-            if len(common) > len(line):
-                line = common
-            elif len(found) > 1 and twice:
-                put("  ".join(found[:30]) + (f"  ... {len(found) - 30} more" if len(found) > 30 else ""))
-                put("\n" + prompt + line)
-                continue
-            else:
-                put("\a" + prompt + line)
-                continue
-        elif k in ("\x7f", "\x08"):
-            line = line[:-1]
-        elif len(k) == 1 and k.isprintable():
-            line += k
-        put(prompt + line)
-
-
 def view(s: Settings, pdf: Path, start_overview: bool = False) -> int:
     """`my-pdf <FILE>`: the viewer -- the page and its keys, `g` the
     overview (START_OVERVIEW: `my-pdf pages`), `u` undoes the last change;
@@ -2480,13 +2501,13 @@ def view(s: Settings, pdf: Path, start_overview: bool = False) -> int:
         return 0
     import my_term
     import termios
-    import tty
-    fd = sys.stdin.fileno()
-    old = termios.tcgetattr(fd)
+    fd, pane.keys = sys.stdin.fileno(), sys.stdin
+    old, silent = termios.tcgetattr(fd), termios.tcgetattr(fd)
+    silent[3] &= ~(termios.ECHO | termios.ICANON)     # between two reads too: a key typed then is not echoed
     resized = [False]
     signal.signal(signal.SIGWINCH, lambda _n, _f: resized.__setitem__(0, True))
     phase(f"viewing {pdf}")
-    pane.functions("all", ("q", "u", "\x04"))
+    pane.functions("all", ("q", "u", "w", "b", "\x04"))
     line = io.StringIO()
     prompt = pane.key_prompt(line, 80)
 
@@ -2501,7 +2522,7 @@ def view(s: Settings, pdf: Path, start_overview: bool = False) -> int:
         col.write(f"\x1b[{note_row[0]};{pane.at.x0}H\x1b[K" + text.replace("\n", "\n\x1b[K"))
         sys.stderr.flush()
     try:
-        tty.setcbreak(fd, termios.TCSANOW)
+        termios.tcsetattr(fd, termios.TCSANOW, silent)
         pane.show(pdf)
         if start_overview:
             overview(pane, pdf, fd, pane.changes)
@@ -2538,6 +2559,13 @@ def view(s: Settings, pdf: Path, start_overview: bool = False) -> int:
             k = page_key(key)
             if k == "q":
                 return 0
+            if k in ("w", "b"):
+                note = pane.note(pdf, f"page {pane.page}", fd)
+                if note and k == "b":
+                    return 0
+                pane.show(pdf, pane.page)
+                shown = (-1, -1.0, -1)
+                continue
             did = pane.undo() if k == "u" else pane.do(k, fd, put)
             if did is None:
                 if k == "u" or not pane.act(k):
@@ -2589,7 +2617,7 @@ VIEWER KEYS  PageDown PageUp  the next / previous page (Fn+Down, Fn+Up)
              + = - 0          zoom in, out, fit again -- around the middle
              arrows           pan PAN_STEP of what is shown, to the page's edge
              g                the grid: every page small, its number under it;
-                              a move typed, then Enter (Enter alone or Esc: back)
+                              a move typed (p9a5), then Enter; Esc: back
              r                rename (an edit line; Tab completes, Tab-Tab lists)
              x                split: before the pages typed (the one shown offered)
              a p              append, prepend: another file's pages (an edit line)
@@ -2597,6 +2625,9 @@ VIEWER KEYS  PageDown PageUp  the next / previous page (Fn+Down, Fn+Up)
              P                its print dialog (Preview's), PRINT_TIMEOUT
              u                take back the last change -- a reorder, a rename,
                               a split, an append or prepend
+             w                write a note about the page (Ctrl+S saves it), then
+                              go on; b: the same, and the viewer ends (from the
+                              grid: back). Said at the end, sent by NOTE_COMMAND
              q                quit
   The first picture of a page is a quick blurry one only while the sharp one
   is not ready; the pages beside it are drawn behind the one shown. Inside
@@ -3006,6 +3037,36 @@ def _settled(pane: Pane) -> None:
     while pane.pdf is not None and pane.shown_height < pane.sharp() and time.time() < until:
         time.sleep(0.02)
         pane.refresh()
+
+
+class _Typed(io.TextIOWrapper):
+    """A pipe's end that says it is a terminal."""
+    def isatty(self) -> bool:
+        return True
+
+
+@contextlib.contextmanager
+def _typing() -> Generator[tuple[_Typed, Callable[[bytes], None]]]:
+    """A terminal to type at where none can be had (a sandbox gives no pty):
+    a pipe that says it is one, its modes kept nowhere -- and what types."""
+    import termios
+    my_term_file()                                       # makes it importable, as terminal() does
+    r, w = os.pipe()
+    modes = termios.tcgetattr, termios.tcsetattr, termios.tcflush
+    none: Any = [0, 0, 0, 0, 0, 0, [0] * 32]
+    termios.tcgetattr = lambda _fd: [*none[:6], [0] * 32]
+    termios.tcsetattr = lambda _fd, _when, _mode: None
+    termios.tcflush = lambda _fd, _queue: None
+    keys = _Typed(io.BufferedReader(io.FileIO(r)), encoding="utf-8")
+
+    def types(data: bytes) -> None:
+        os.write(w, data)
+    try:
+        yield keys, types
+    finally:
+        termios.tcgetattr, termios.tcsetattr, termios.tcflush = modes
+        os.close(w)
+        keys.close()
 
 
 def _pane(s: Settings) -> Pane:
@@ -3557,22 +3618,6 @@ def t_end_unpictures(t: T) -> None:
     t.check(got == "\x1b[?1049l", f"no terminal: the screen given back alone: {got!r}")
 
 
-def t_picture_answer_read_key(t: T) -> None:
-    """read_key: a key, an escape sequence whole, "q" at the input's end --
-    and "" for what the terminal says itself (a control string: APC, DCS,
-    an OSC ended by BEL), the key typed behind it the next one."""
-    r, w = os.pipe()
-    try:
-        os.write(w, b"a\x1b[A\x1b[5~\x1bOP" + PICTURE_ANSWER + b"q\x1bP>|iTerm2 3.7.7\x1b\\\x1b]11;rgb:0/0/0\x07=\x1b")
-    finally:
-        os.close(w)                                       # all of it written and the end reached: no read can wait
-    try:
-        got = [read_key(r) for _ in range(11)]
-    finally:
-        os.close(r)
-    t.check(got == ["a", "\x1b[A", "\x1b[5~", "\x1bOP", "", "q", "", "", "=", "\x1b", "q"], repr(got))
-
-
 def t_blurry_first_adaptive(t: T) -> None:
     """The first picture: when the sharp drawing is slow, the blurry one
     (BLURRY high) is shown first and the sharp one drawn over it when it
@@ -3694,7 +3739,9 @@ def t_config(t: T) -> None:
     rc2, _, errs = t.run(["--create-config", str(f)])
     t.check(rc == 0 and f.read_text(encoding="utf-8") == DEFAULT_CONFIG and rc2 == 2 and "ERROR 030" in errs, f"{rc} {rc2} {errs!r}")
     f.write_text('PAN_STEP="0.2"\n', encoding="utf-8")
-    t.check(load_settings(str(f)).pan_step == 0.2, "read")
+    t.check(load_settings(str(f)).pan_step == 0.2 and load_settings(str(f)).note_command == "", "read")
+    f.write_text('NOTE_COMMAND="tell me"\n', encoding="utf-8")
+    t.check(load_settings(str(f)).note_command == "tell me", "NOTE_COMMAND read")
     for text, code in (('NOPE="1"\n', "006"), ('PAN_STEP="0"\n', "004"), ("PAN_STEP=1\n", "001")):
         f.write_text(text, encoding="utf-8")
         try:
@@ -3875,49 +3922,54 @@ def t_grid(t: T) -> None:
     t.check(g.h == 3 and g.per_row * g.rows < 2000, f"too many: {g}")
 
 
+def _until(done: Callable[[], bool]) -> None:
+    """Until DONE, 10 s at most."""
+    deadline = time.time() + 10
+    while not done() and time.time() < deadline:
+        time.sleep(0.05)
+
+
+def _overview(pane: Pane, pdf: Path, ch: Changes, keys: Callable[[Callable[[bytes], None], io.StringIO], None]) -> str:
+    """The overview, KEYS run beside it: given what types, and the screen so far -- all it drew."""
+    import threading as th
+    with _typing() as (stdin, types):
+        pane.keys = stdin
+
+        def body(cap: io.StringIO) -> None:
+            th.Thread(target=keys, args=(types, cap), daemon=True).start()
+            overview(pane, pdf, stdin.fileno(), ch)
+        return _screen(body)
+
+
 def t_overview_moves(t: T) -> None:
     """The overview, driven by keys: a move typed and Enter writes the file
-    in the new order and draws the pages again; u takes it back; Enter on
-    an empty line goes back to the viewer."""
+    in the new order and draws the pages again; u takes it back; Enter
+    goes back to the viewer. The keys it takes stand under the pages, w and
+    b with them, and a picture is drawn from the row the cursor is in."""
     st = _stub_mutool(t)
     s = dataclasses.replace(_stub_qpdf(t, pages=3), mutool=st.mutool)
     pdf = t.dir / "o.pdf"
     pdf.write_bytes(b"FIRST")
     pane = _pane(s)
     pane.pdf, pane.pages = pdf, 3
-    r, w = os.pipe()
     seen: list[bytes] = []
-    try:
-        ch = Changes(s)
 
-        def body(_cap: io.StringIO) -> None:
-            import threading as th
-
-            def keys() -> None:
-                deadline = time.time() + 10
-                while pane.drawings.best(pdf, 1) is None and time.time() < deadline:
-                    time.sleep(0.05)
-                time.sleep(0.3)                          # the overview drawn again with its first page
-                os.write(w, b"p3b1\r")
-                while pdf.read_bytes() == b"FIRST" and time.time() < deadline:
-                    time.sleep(0.05)
-                seen.append(pdf.read_bytes())
-                os.write(w, b"u")
-                while pdf.read_bytes() != b"FIRST" and time.time() < deadline:
-                    time.sleep(0.05)
-                seen.append(pdf.read_bytes())
-                os.write(w, b"\r")
-            th.Thread(target=keys, daemon=True).start()
-            overview(pane, pdf, r, ch)
-        drawn = _screen(body)
-    finally:
-        os.close(r)
-        os.close(w)
+    def keys(types: Callable[[bytes], None], _cap: io.StringIO) -> None:
+        _until(lambda: pane.drawings.best(pdf, 1) is not None)
+        time.sleep(0.3)                                  # its picture drawn
+        types(b"p3b1\r")
+        _until(lambda: pdf.read_bytes() != b"FIRST")
+        seen.append(pdf.read_bytes())
+        types(b"u")
+        _until(lambda: pdf.read_bytes() == b"FIRST")
+        seen.append(pdf.read_bytes())
+        types(b"\r")
+    drawn = _overview(pane, pdf, Changes(s), keys)
     t.check(seen == [b"NEW 3,1-2", b"FIRST"], f"written, then taken back: {seen}")
-    t.check("move> " in drawn and "u takes it back" in drawn, f"the overview drawn: {drawn[-300:]!r}")
+    t.check("move: " in drawn and "u takes it back" in drawn, f"the overview drawn: {drawn[-300:]!r}")
+    t.check("[p]9a5, p8b3, p9-11a5: move [u]ndo [w]rite [b]ack" in drawn, f"its keys: {drawn[:600]!r}")
     small = [m for m in _PICTURE.findall(drawn) if int(m[1]) < 39]
-    t.check(bool(small) and all(int(m[4]) == 40 - 1 - (int(m[1]) + 1) * k for m in small[:1] for k in (0,)),
-            f"the small pages drawn from the move line, the last row: {small[:2]}")
+    t.check(bool(small) and int(small[0][4]) == 40 - 2 - 1, f"a page of the first row drawn from the key line, row 38: {small[:2]}")
 
 
 def t_overview_typing(t: T) -> None:
@@ -3929,37 +3981,47 @@ def t_overview_typing(t: T) -> None:
     pdf.write_bytes(b"%PDF")
     pane = _pane(_stub_mutool(t))
     pane.pdf, pane.pages = pdf, 3
-    r, w = os.pipe()
     mark = [0]
-    try:
-        def body(cap: io.StringIO) -> None:
-            import threading as th
 
-            def keys() -> None:
-                deadline = time.time() + 10
-                while any(pane.drawings.best(pdf, p) is None for p in (1, 2, 3)) and time.time() < deadline:
-                    time.sleep(0.05)
-                time.sleep(0.5)                          # the last page's picture drawn
-                mark[0] = len(cap.getvalue())
-                for c in b"p3b":
-                    os.write(w, bytes([c]))
-                    time.sleep(0.2)
-                os.write(w, b"\x1b")                     # the line emptied
-                time.sleep(0.2)
-                os.write(w, b"\x1b")                     # back
-            th.Thread(target=keys, daemon=True).start()
-            overview(pane, pdf, r, Changes(pane.s))
-        drawn = _screen(body)
-    finally:
-        os.close(r)
-        os.close(w)
+    def keys(types: Callable[[bytes], None], cap: io.StringIO) -> None:
+        _until(lambda: len(_PICTURE.findall(cap.getvalue())) == 3)
+        time.sleep(0.3)                                  # nothing more to come
+        mark[0] = len(cap.getvalue())
+        for c in b"p3b":
+            types(bytes([c]))
+            time.sleep(0.2)
+        types(b"\x1b")                                   # no move
+        time.sleep(0.3)
+        types(b"\x1b")                                   # back
+    drawn = _overview(pane, pdf, Changes(pane.s), keys)
     first, typing = drawn[:mark[0]], drawn[mark[0]:]
     cols = sorted(m[5] for m in _PICTURE.findall(first))
     t.check(first.count("\x1b[2J") == 1 and len(cols) == 3 and len(set(cols)) == 3,
             f"drawn whole once, each page once: {first.count(chr(27) + '[2J')} clears, pictures at columns {cols}")
-    t.check("\x1b[2J" not in typing and "<picture " not in typing and "move> p3b" in typing,
+    t.check("\x1b[2J" not in typing and "<picture " not in typing and "move: p3b" in typing,
             f"typing writes the move line alone: {typing.count(chr(27) + '[2J')} clears, "
             f"{typing.count('<picture ')} pictures, {typing[-200:]!r}")
+
+
+def t_overview_notes(t: T) -> None:
+    """w and b in the overview: w's note is kept and the overview drawn and
+    asked again, a key it does not take is told; b with nothing written asks
+    again, b with a note goes back."""
+    pdf = t.dir / "o.pdf"
+    pdf.write_bytes(b"%PDF")
+    pane = _pane(_stub_mutool(t))
+    pane.pdf, pane.pages = pdf, 3
+    at: list[int] = []
+
+    def keys(types: Callable[[bytes], None], cap: io.StringIO) -> None:
+        for typed in (b"w", b"too small\x13", b"b", b"\x13", b"z", b"b", b"wrong order\x13"):
+            time.sleep(0.4)
+            at.append(len(pane.notes))
+            types(typed)
+    drawn = _overview(pane, pdf, Changes(pane.s), keys)
+    t.check(at == [0, 0, 1, 1, 1, 1, 1], f"notes before each key: {at}")
+    t.check(pane.notes == [f"note: {pdf}, the grid of its pages: {x}" for x in ("too small", "wrong order")], f"{pane.notes}")
+    t.check("your note is kept" in drawn and "\a" in drawn and "'z' is no key here" in drawn, f"said: {drawn[-400:]!r}")
 
 
 def t_cli_verbs(t: T) -> None:
@@ -4102,26 +4164,89 @@ def t_changes_rename(t: T) -> None:
 
 def t_edit_line(t: T) -> None:
     """The rename line: Tab completes as far as the choices agree, a second
-    Tab lists them all, Enter takes the line; Esc gives None -- and no
-    warning of Python's lands on the screen (os.path.commonprefix's, 3.15)."""
-    import warnings
+    Tab lists them all, Enter takes the line; Esc gives None, and so does
+    the input's end."""
+    pane = _pane(DEFAULTS)
+    got: list[str | None] = []
+    with _typing() as (stdin, types):
+        pane.keys = stdin
+
+        def body(_cap: io.StringIO) -> None:
+            for typed, value in ((b"ab\t\t\r", ""), (b"x\x1b", "y"), (b"x\x04", "")):
+                types(typed)
+                got.append(pane.line(stdin.fileno(), pane.put, "rename to: ", value, lambda _x: ["abc1.pdf", "abc2.pdf", "xyz.pdf"]))
+        drawn = _screen(body)
+    t.check(got[:2] == ["abc", None] and "abc1.pdf" in drawn and "abc2.pdf" in drawn, f"{got!r} {drawn!r}")
     r, w = os.pipe()
-    drawn: list[str] = []
+    os.close(w)
+    pane.keys = None
     try:
-        with warnings.catch_warnings(record=True) as warned:
-            warnings.simplefilter("always")
-            os.write(w, b"ab\t\t\r")
-            got = edit_line(r, drawn.append, "rename to: ", "", lambda _x: ["abc1.pdf", "abc2.pdf", "xyz.pdf"])
-            os.write(w, b"x\x1b")
-            gone = edit_line(r, drawn.append, "rename to: ", "y", lambda _x: [])
+        _screen(lambda _cap: got.append(pane.line(r, pane.put, "rename to: ", "y", lambda _x: [])))
     finally:
         os.close(r)
-        os.close(w)
-    t.check(got == "abc" and "abc1.pdf  abc2.pdf" in drawn and gone is None, f"{got!r} {drawn}")
-    t.check(not warned, f"no warning: {[str(x.message) for x in warned]}")
-    cases = {("abc1", "abc2"): "abc", ("a", "b"): "", ("abc",): "abc", ("abc", "ab"): "ab", (): "", ("", "a"): ""}
-    for words, want in cases.items():
-        t.check(common_start(words) == want, f"common_start{words}: {common_start(words)!r}, not {want!r}")
+    t.check(got[-1] is None, f"the input's end: {got}")
+
+
+def _view(t: T, s: Settings, pdf: Path, keys: Sequence[bytes]) -> tuple[int, str, str]:
+    """view() of PDF at a stand-in terminal, KEYS typed 0.4 s apart: its rc,
+    its screen, what it said after it."""
+    import my_term
+    import threading as th
+    old = SEAMS.not_terminal, SEAMS.terminal, sys.stdin, signal.getsignal(signal.SIGWINCH)
+    rc = [-1]
+    with _typing() as (stdin, types):
+        def typing() -> None:
+            for k in keys:
+                time.sleep(0.4)
+                types(k)
+        SEAMS.not_terminal = lambda _fd: ""
+        SEAMS.terminal = lambda: my_term.Terminal("iterm2", "iTerm2 3.7.9", False, False, True)
+        sys.stdin = stdin
+        try:
+            def body(_cap: io.StringIO) -> None:
+                th.Thread(target=typing, daemon=True).start()
+                rc[0] = view(s, pdf)
+            drawn = _screen(body)
+        finally:
+            SEAMS.not_terminal, SEAMS.terminal, sys.stdin = old[:3]
+            signal.signal(signal.SIGWINCH, old[3])
+    screen, _, said = drawn.partition("\x1b[?1049l")
+    return rc[0], screen, said
+
+
+def t_view_notes(t: T) -> None:
+    """The viewer's w and b, the case of the user's rule ("We ALWAYS need a
+    w and b as well"): w writes a note, hands it to NOTE_COMMAND and asks
+    again; b with nothing written asks again, b with a note ends the viewer;
+    Ctrl-C in the editor cancels the note alone;
+    what was written is said when it ends, and a NOTE_COMMAND that fails
+    with its status and its last line."""
+    took = t.dir / "took"
+    pdf = t.dir / "bill.pdf"
+    pdf.write_bytes(b"%PDF")
+    s = _stub_mutool(t)
+    ok = dataclasses.replace(s, note_command=f"printf '%s|' >> {took}")
+    rc, drawn, said = _view(t, ok, pdf, (b"w", b"page is skewed\x13", b"b", b"\x13", b"b", b"rescan $(id) it\x13"))
+    first, last = f"{pdf}, page 1: page is skewed", f"{pdf}, page 1: rescan $(id) it"
+    t.check(rc == 0 and took.read_text(encoding="utf-8") == f"{first}|{last}|", f"rc {rc}, handed over: {took.read_text(encoding='utf-8')!r}")
+    t.check(f"note: {first}" in said and f"note: {last}" in said, f"said at the end: {said!r}")
+    t.check("your note is sent" in drawn, f"said under the keys: {drawn[-400:]!r}")
+    bad = dataclasses.replace(s, note_command="echo no such project >&2; exit 3; :")
+    rc, drawn, said = _view(t, bad, pdf, (b"w", b"never sent\x03", b"w", b"x\x13", b"q"))
+    why = "NOTE_COMMAND failed [3]: no such project"
+    t.check(rc == 0 and why in drawn and why in said and f"note: {pdf}, page 1: x" in said
+            and "never sent" not in said, f"rc {rc}, a note cancelled is none, the viewer goes on: {said!r}")
+
+
+def t_no_own_key_read(t: T) -> None:
+    """No line of my-pdf's own waits for the person at the terminal: keys,
+    lines and notes are read by my_term, which offers w and b."""
+    import ast
+    tree = ast.parse(Path(os.path.realpath(__file__)).read_text(encoding="utf-8"))
+    calls = {n.func.attr if isinstance(n.func, ast.Attribute) else n.func.id: n.lineno
+             for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, (ast.Attribute, ast.Name))}
+    own = {k: v for k, v in calls.items() if k in ("setcbreak", "setraw", "input", "getpass")}
+    t.check(not own, f"reads the terminal itself: {own}")
 
 
 def _code(f: Callable[[], object]) -> str:
@@ -4249,7 +4374,7 @@ def t_embed_spec(t: T) -> None:
 
 def t_view_keys(t: T) -> None:
     """The viewer's key line and reader are my_term's Prompt: the line is
-    drawn from the house table -- u and q with its labels, the page keys
+    drawn from the house table -- u, w, b and q with its labels, the page keys
     grouped, each function on its key -- and a key comes back as a sign
     page_key turns into what Pane.act takes. A viewer whose Prompt offered
     more or fewer keys than its pane has would draw a lie."""
@@ -4259,7 +4384,7 @@ def t_view_keys(t: T) -> None:
     line = io.StringIO()
     pane.key_prompt(line, 200).draw()
     want = ("[\u21df \u21de] page [\u2191 \u2193 \u2192 \u2190] pan [+ = - 0] zoom [g]rid [r]ename [T]rash [x] split here "
-            "[a]ppend [p]repend [P]rint [u]ndo [q]uit: ")
+            "[a]ppend [p]repend [P]rint [u]ndo [w]rite [b]ack [q]uit: ")
     t.check(line.getvalue() == want, f"{line.getvalue()!r}")
     keys = {}
     for sign in ("\u21df", "\u21de", "\u2191", "\u2193", "\u2192", "\u2190", "+", "g", "u", "q"):
@@ -4299,12 +4424,12 @@ def t_pane_do(t: T) -> None:
     try:
         def body(_cap: io.StringIO) -> None:
             pane.show(pdf, 5)
-            os.write(w, b"\r")
+            os.write(w, b"\n")
             d = pane.do("x", r, lambda _x: None)
             got.append(f"{d.said if d else None} | {pane.pdf.name if pane.pdf else None} p{pane.page}")
             u = pane.undo()
             got.append(f"{u.said if u else None} | {pane.pdf.name if pane.pdf else None} p{pane.page}")
-            os.write(w, str(other).encode() + b"\r")
+            os.write(w, str(other).encode() + b"\n")
             d = pane.do("a", r, lambda _x: None)
             got.append(f"{d.said if d else None} | {pdf.read_bytes()!r} {other.exists()}")
             u = pane.undo()
@@ -4631,7 +4756,7 @@ def t_run_tests_titles(t: T) -> None:
         t.check(rc == 2 and f"ERROR {code}" in errs, f"{argv}: rc {rc} {errs!r}")
 
 
-SUITE_TESTS: Final = (t_suite_guard,)
+SUITE_TESTS: Final = (t_suite_guard, t_no_own_key_read)
 
 
 def test_title(test: Callable[[T], None]) -> str:
@@ -4643,9 +4768,9 @@ def test_title(test: Callable[[T], None]) -> str:
 
 TESTS: Final = (t_ctrl_c_while_starting, t_no_my_term, t_column_beside_page, t_pnm_and_box, t_box_coloured_header, t_png_valid, t_draw_in_memory, t_page_keys,
                 t_picture_box_shape, t_column_kept, t_scroll_redraws, t_wait_draws_sharp,
-                t_exit_code_after_close, t_picture_answer_dropped, t_first_early, t_first_taken_over, t_end_unpictures, t_picture_answer_read_key,t_blurry_first_adaptive, t_embed_api, t_view_keys, t_pane_why, t_config, t_cli, t_complete, t_moves, t_reorder_cli,
+                t_exit_code_after_close, t_picture_answer_dropped, t_first_early, t_first_taken_over, t_end_unpictures,t_blurry_first_adaptive, t_embed_api, t_view_keys, t_pane_why, t_config, t_cli, t_complete, t_moves, t_reorder_cli,
                 t_changes_undo, t_leftovers, t_grid, t_overview_moves, t_overview_typing, t_cli_verbs, t_forget_stale,
-                t_rename, t_trash_cli, t_print, t_changes_rename, t_edit_line,
+                t_rename, t_trash_cli, t_print, t_changes_rename, t_edit_line, t_view_notes, t_overview_notes, t_no_own_key_read,
                 t_split, t_split_cli, t_join_cli, t_embed_spec, t_pane_do, t_install, t_install_shared, t_install_programs, t_app_real, t_default,
                 t_suite_guard, t_run_tests_titles)
 

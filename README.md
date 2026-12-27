@@ -29,16 +29,23 @@ working, as early as possible. Standalone, and as a module other tools embed
   picture to its cells: each is cut to their shape, white beyond the page.
 - **Reordering.** `g` (grid) in the viewer, or `my-pdf pages <FILE>`, shows every
   page small with its number under it, as large as lets them all fit
-  (PageDown/PageUp for more). A move is typed on the line at the bottom --
-  only that line changes while it is typed -- and Enter does it: `p9a5` puts page 9 after page 5, `p8b3` page 8 right before
-  page 3, `p9-11a5` pages 9 to 11 after page 5. Several on one line name pages
+  (PageDown/PageUp for more), the keys below them. `p` opens the move line at
+  the bottom -- only that line changes while a move is typed -- and Enter does
+  it: `p9a5` puts page 9 after page 5, `p8b3` page 8 right before page 3, `p9-11a5` pages 9 to 11 after page 5. Several on one line name pages
   by the numbers shown when it was typed, so `p9a5 p8b3` is 1 2 8 3 4 5 9 6 7
   ... -- the numbers never shift mid-line. The overview is drawn again in the
-  new order, numbered anew; Enter on an empty line or Esc goes back. A page
+  new order, numbered anew; Esc leaves the move line, then the overview. A page
   the file does not have, or a move onto its own pages, is refused and nothing
   moves. `my-pdf reorder <MOVE>.. <FILE>` does the same without asking (the
   moves and the file in any order; `my-pdf <FILE> reorder <MOVE>..` too) and
   says the new order in one line.
+- **Notes.** `w` in the viewer or the overview opens an editor for a note about
+  the page (Ctrl+S saves it, Ctrl+C throws it away), then you go on; `b` is the
+  same, and the viewer ends (the overview: back to the viewer) -- unless nothing
+  was written. Each note is said when the viewer ends, with the file and the page,
+  and handed at once to NOTE_COMMAND as its last argument, e.g.
+  `NOTE_COMMAND="my-notes add"` runs `my-notes add "/path/bill.pdf, page 2: too
+  dark"`; one that fails is said with its exit status. No NOTE_COMMAND: only said.
 - **Rename, trash, print.** In the viewer `r` renames on an edit line (Tab
   completes as far as the folders and PDFs agree, a second Tab lists them),
   `T` puts the file in the Trash and ends the viewer, `P` opens Preview's print
@@ -118,8 +125,8 @@ working, as early as possible. Standalone, and as a module other tools embed
   `my-pdf --no-default` gives them back to Preview, only when my-pdf.app had
   them. Before `--install go`, `--default` says so and changes nothing.
 - **Config.** `my-pdf --create-config` prints the defaults: ZOOM_STEP,
-  ZOOM_MAX, PAN_STEP, TEXT_MIN, PRINT_TIMEOUT and the paths of MUTOOL, QPDF and TRASH. Searched in
-  this order: `$MY_PDF_CONFIG`, `--config`, CONFIG_SEARCH_DIR (a key of
+  ZOOM_MAX, PAN_STEP, TEXT_MIN, PRINT_TIMEOUT, NOTE_COMMAND and the paths of MUTOOL, QPDF and TRASH.
+  Searched in this order: `$MY_PDF_CONFIG`, `--config`, CONFIG_SEARCH_DIR (a key of
   `/LINKS/default/site.conf`, where that file exists), `~/.my-pdf.conf`,
   `/etc`, `/usr/local/etc`.
 - **Tests.** `my-pdf --run-tests [<filter>]` (TAP; `--list` prints the run list
