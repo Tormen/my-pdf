@@ -4190,6 +4190,7 @@ def t_edit_line(t: T) -> None:
 def _view(t: T, s: Settings, pdf: Path, keys: Sequence[bytes]) -> tuple[int, str, str]:
     """view() of PDF at a stand-in terminal, KEYS typed 0.4 s apart: its rc,
     its screen, what it said after it."""
+    my_term_file()
     import my_term
     import threading as th
     old = SEAMS.not_terminal, SEAMS.terminal, sys.stdin, signal.getsignal(signal.SIGWINCH)
