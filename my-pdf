@@ -182,7 +182,7 @@ import subprocess
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Generator, Mapping, NoReturn, Protocol, Sequence, TextIO
+from typing import TYPE_CHECKING, Any, Callable, Generator, Literal, Mapping, NoReturn, Protocol, Sequence, TextIO
 
 if TYPE_CHECKING:
     from my_term import Prompt, Terminal
@@ -867,6 +867,8 @@ def draw(s: Settings, pdf: Path, page: int, height: int) -> Pixels:
     rc, out, errs = got
     TIMES.setdefault("drawn", time.monotonic())
     if rc or not out:
+        if protection(s, pdf) == "locked":
+            err("110", LOCKED.format(pdf=pdf))
         err("014", f"{pdf}: page {page}: {errs.decode('utf-8', 'replace').strip() or f'mutool rc {rc}'}")
     return parse_pnm(out)
 
@@ -878,6 +880,32 @@ def page_count(s: Settings, pdf: Path) -> int:
         return int(r.stdout.strip()) if r.returncode in (0, 3) and r.stdout.strip().isdigit() else 0
     except (OSError, subprocess.TimeoutExpired):
         return 0
+
+
+def pages_in(s: Settings, pdf: Path) -> int:
+    """How many pages PDF has -- an ERROR when qpdf cannot tell, a locked one's saying what opens it."""
+    n = page_count(s, pdf)
+    if not n:
+        if protection(s, pdf) == "locked":
+            err("110", LOCKED.format(pdf=pdf))
+        err("070", f"{pdf}: qpdf cannot count its pages -- no PDF?")
+    return n
+
+
+Protection = Literal["none", "changes", "locked", "no PDF"]
+LOCKED: Final = f"{{pdf}}: locked by a password -- `{SCRIPT_NAME} unlock <FILE>` opens it for good"
+
+
+def protection(s: Settings, pdf: Path, password: str = "") -> Protection:
+    """What keeps PDF closed to one who knows PASSWORD, asked of qpdf: `locked`, the password is not this one; `changes`, it
+    opens, but is encrypted -- its publisher forbade changing it, or PASSWORD is right. qpdf reads PASSWORD from its
+    standard input: on a command line every user's `ps` would show it."""
+    try:
+        r = subprocess.run([s.qpdf, "--password-file=-", "--requires-password", str(pdf)], input=f"{password}\n".encode(),
+                           capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return "no PDF"
+    return "locked" if r.returncode == 0 else "changes" if r.returncode == 3 else "none" if not r.stderr.strip() else "no PDF"
 
 
 # --- 4b. changing a file: moves, the new file written whole, the old one kept ---
@@ -963,33 +991,42 @@ def leftovers(pdf: Path) -> list[Path]:
         return []
 
 
-def qpdf_new(s: Settings, pdf: Path, pages: Sequence[str]) -> Path:
-    """A new file of PAGES -- qpdf's `--pages` arguments, files and their
-    ranges -- written by qpdf (bookmarks and text layer kept) beside PDF as
-    `.<name>.my-pdf-new`: its path. When qpdf fails, an ERROR, and nothing is left."""
+def qpdf_new(s: Settings, pdf: Path, words: Sequence[str], password: str = "") -> Path:
+    """A new file written by qpdf as WORDS say (`--pages` and its files and
+    ranges: bookmarks and text layer kept) beside PDF as
+    `.<name>.my-pdf-new`, open to whom PDF is and to nobody else: its path.
+    PASSWORD goes to qpdf's standard input. When qpdf fails, an ERROR, and nothing is left."""
     tmp = pdf.with_name(f".{pdf.name}.my-pdf-new")
     try:
-        r = subprocess.run([s.qpdf, str(pdf), "--pages", *pages, "--", str(tmp)],
-                           capture_output=True, text=True, timeout=300)
+        tmp.unlink(missing_ok=True)
+        os.close(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        tmp.chmod(pdf.stat().st_mode & 0o777)
+        r = subprocess.run([s.qpdf, *words, str(tmp)], input=f"{password}\n", encoding="utf-8", errors="replace",
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
     except (OSError, subprocess.TimeoutExpired) as e:
         tmp.unlink(missing_ok=True)
         err("063", f"{s.qpdf}: {getattr(e, 'strerror', None) or e} -- qpdf writes the pages (brew qpdf)")
-    if r.returncode not in (0, 3) or not tmp.is_file():       # 3: qpdf's warnings, the file written
+    if r.returncode not in (0, 3) or not (tmp.is_file() and tmp.stat().st_size):       # 3: qpdf's warnings, the file written
         tmp.unlink(missing_ok=True)
         err("064", f"{pdf}: qpdf refused [rc {r.returncode}]: {r.stderr.strip()[:200]} -- nothing changed")
     return tmp
 
 
+def paged(pdf: Path, pages: Sequence[str]) -> list[str]:
+    """qpdf's words for PDF made of PAGES, files and their ranges."""
+    return [str(pdf), "--pages", *pages, "--"]
+
+
 def write_pages(s: Settings, pdf: Path, order: Sequence[int]) -> Path:
     """PDF with its pages in ORDER (write_new)."""
-    return write_new(s, pdf, [str(pdf), ranges(order)])
+    return write_new(s, pdf, paged(pdf, [str(pdf), ranges(order)]))
 
 
-def write_new(s: Settings, pdf: Path, pages: Sequence[str]) -> Path:
-    """PDF made of PAGES (qpdf_new), put in its place by one rename; the
+def write_new(s: Settings, pdf: Path, words: Sequence[str], password: str = "") -> Path:
+    """PDF written anew as WORDS say (qpdf_new), put in its place by one rename; the
     version it replaced kept beside it as a hidden hard link -- returned,
     for the Trash or for undo. Nothing changes when qpdf fails."""
-    tmp = qpdf_new(s, pdf, pages)
+    tmp = qpdf_new(s, pdf, words, password)
     old = old_name(pdf)
     try:
         os.link(pdf, old)
@@ -1146,7 +1183,7 @@ def split_pdf(s: Settings, pdf: Path, starts: Sequence[int], n: int) -> list[Par
     made: list[Path] = []
     try:
         for p in parts:
-            tmp = qpdf_new(s, pdf, [str(pdf), p.pages])
+            tmp = qpdf_new(s, pdf, paged(pdf, [str(pdf), p.pages]))
             try:
                 os.link(tmp, p.path)            # never over a file that came meanwhile
             except OSError as e:
@@ -1191,17 +1228,13 @@ def join_pdf(s: Settings, pdf: Path, others: Sequence[Path], before: bool) -> Jo
         if ident(o) in seen:
             err("095", f"{o} named twice -- nothing joined")
         seen.add(ident(o))
-        k = page_count(s, o)
-        if not k:
-            err("070", f"{o}: qpdf cannot count its pages -- no PDF?")
+        k = pages_in(s, o)
         added += k
         counts.append(f"{o.name}'s {k}")
-    n = page_count(s, pdf)
-    if not n:
-        err("070", f"{pdf}: qpdf cannot count its pages -- no PDF?")
+    n = pages_in(s, pdf)
     mine = [str(pdf), "1-z"]
     theirs = [w for o in others for w in (str(o), "1-z")]
-    old = write_new(s, pdf, theirs + mine if before else mine + theirs)
+    old = write_new(s, pdf, paged(pdf, theirs + mine if before else mine + theirs))
     return Joined(old, added, f"{', '.join(counts)} page(s) {'before' if before else 'after'} its {n}, {n + added} in all")
 
 
@@ -1345,9 +1378,7 @@ def cmd_reorder(s: Settings, words: Sequence[str]) -> int:
     if not pdf.is_file():
         err("020", f"{pdf}: no such file")
     phase(f"reordering {pdf}")
-    n = page_count(s, pdf)
-    if not n:
-        err("070", f"{pdf}: qpdf cannot count its pages -- no PDF?")
+    n = pages_in(s, pdf)
     order = reordered(n, moves)
     if order == list(range(1, n + 1)):
         OUT.result(f"{pdf} -- already in that order, nothing written")
@@ -1366,9 +1397,7 @@ def cmd_split(s: Settings, words: Sequence[str]) -> int:
     if not pdf.is_file():
         err("020", f"{pdf}: no such file")
     phase(f"splitting {pdf}")
-    n = page_count(s, pdf)
-    if not n:
-        err("070", f"{pdf}: qpdf cannot count its pages -- no PDF?")
+    n = pages_in(s, pdf)
     parts = split_pdf(s, pdf, split_starts(n, words[1:]), n)
     to_trash(s, pdf)
     OUT.result(f"{pdf} -> {', '.join(str(p.path) for p in parts)}  (pages {', '.join(p.pages for p in parts)}; the file to the Trash)")
@@ -1389,6 +1418,56 @@ def cmd_join(s: Settings, words: Sequence[str], before: bool) -> int:
         to_trash(s, o)
     OUT.result(f"{pdf} -> {pdf}  ({j.said}; {', '.join(o.name for o in others)} and the version before to the Trash)")
     return 0
+
+
+def password_typed(pdf: Path) -> str:
+    """The password of PDF as it is typed, not shown -- "" for Return alone, which leaves it locked. Without a terminal the
+    next line of standard input, so a password manager can hand it over. The one question here without w and b: each key
+    typed is part of the password."""
+    if not sys.stdin.isatty():
+        return sys.stdin.readline().rstrip("\r\n")
+    import getpass
+    return getpass.getpass(f"password of {pdf.name} (not shown; Return: leave it locked): ")
+
+
+def password_of(s: Settings, pdf: Path, known: list[str]) -> str:
+    """The password that opens PDF, locked: one of KNOWN, typed for a file before, else asked until it is right -- into KNOWN then."""
+    for word in known:
+        if protection(s, pdf, word) == "changes":
+            return word
+    while word := password_typed(pdf):
+        if protection(s, pdf, word) == "changes":
+            known.append(word)
+            return word
+        OUT.error("    not its password")
+    err("111", f"{pdf}: still locked, no password given -- nothing changed")
+
+
+def cmd_unlock(s: Settings, words: Sequence[str]) -> int:
+    """`unlock <FILE>..` -- each written anew without its encryption, by its password when it asks for one, the version before to
+    the Trash, a line each; one that stays locked an ERROR line, the rest go on. No password is kept or shown."""
+    if not words:
+        err("112", f"unlock: which FILE? ({SCRIPT_NAME} --help)")
+    rc, known = 0, list[str]()
+    for w in words:
+        pdf = Path(w)
+        phase(f"unlocking {pdf}")
+        try:
+            if not pdf.is_file():
+                err("020", f"{pdf}: no such file")
+            how = protection(s, pdf)
+            if how == "no PDF":
+                err("070", f"{pdf}: qpdf cannot read it -- no PDF?")
+            if how == "none":
+                OUT.result(f"{pdf} -- opens without a password, nothing written")
+                continue
+            word = password_of(s, pdf, known) if how == "locked" else ""
+            to_trash(s, write_new(s, pdf, ["--password-file=-", "--decrypt", str(pdf)], word))
+            OUT.result(f"{pdf} -> {pdf}  ({'opens without a password now' if how == 'locked' else 'may be changed now'}; the version before to the Trash)")
+        except PdfError as e:
+            OUT.error(f"ERROR {e.code} [2]: {e.text}")
+            rc = 2
+    return rc
 
 
 APP_NAME: Final = f"{SCRIPT_NAME}.app"
@@ -2064,9 +2143,7 @@ class Pane:
         return Did(f"renamed: {now} -- u takes it back", now, made=(now,), gone=(pdf,))
 
     def _split(self, fd: int, put: Callable[[str], None], pdf: Path) -> Did:
-        n = self.pages or page_count(self.s, pdf)
-        if not n:
-            err("070", f"{pdf}: qpdf cannot count its pages -- no PDF?")
+        n = self.pages or pages_in(self.s, pdf)
         text = self.line(fd, put, "split before pages: ", str(self.page) if self.page >= 2 else "", lambda _t: ())
         if text is None or not text.strip():
             return Did("", pdf)
@@ -2597,6 +2674,8 @@ usage: {SCRIPT_NAME} [OPTIONS] <FILE>                    view its pages
        {SCRIPT_NAME} [OPTIONS] rename <FILE> <NEW>       a bare NEW stays in its folder, keeps its .pdf
        {SCRIPT_NAME} [OPTIONS] trash <FILE>..            to the Trash
        {SCRIPT_NAME} [OPTIONS] print <FILE>              its print dialog (Preview's)
+       {SCRIPT_NAME} [OPTIONS] unlock <FILE>..           opens without its password from now on: asked
+                                                   once, not shown; also lifts "no changes"
                   any verb takes its FILE first too: {SCRIPT_NAME} <FILE> reorder p9a5
 
 Shows a PDF's pages in iTerm2 or ShellFish: the whole screen, as `less`
@@ -2703,8 +2782,8 @@ def create_config(target: str | None) -> int:
     return 0
 
 
-VERBS: Final = ("pages", "reorder", "split", "append", "prepend", "rename", "trash", "print", "diag")
-PDF_WORDS: Final = ("append", "prepend", "trash")   # after these, every word Tab offers is a PDF
+VERBS: Final = ("pages", "reorder", "split", "append", "prepend", "rename", "trash", "print", "unlock", "diag")
+PDF_WORDS: Final = ("append", "prepend", "trash", "unlock")   # after these, every word Tab offers is a PDF
 DIAG_BLOCKS: Final = ("complete",)
 
 
@@ -2784,7 +2863,7 @@ def complete(words: Sequence[str]) -> list[str]:
     """What Tab offers after `my-pdf` and WORDS -- the last one the one typed:
     options after a dash; go after --install; the verbs after a FILE given
     first; else PDF files and folders where a FILE goes -- first, right
-    after a verb, any word after append, prepend, trash -- and, as the first
+    after a verb, any word after append, prepend, trash, unlock -- and, as the first
     word, the verbs."""
     cur = words[-1] if words else ""
     if list(words[-2:-1]) == ["--run-tests"]:
@@ -2914,6 +2993,8 @@ def run(argv: Sequence[str]) -> int:
         return cmd_trash(s, c.words)
     if c.command == "print":
         return cmd_print(s, c.words)
+    if c.command == "unlock":
+        return cmd_unlock(s, c.words)
     return view(s, Path(c.words[0]), c.command == "pages")
 
 
@@ -4241,12 +4322,13 @@ def t_view_notes(t: T) -> None:
 
 def t_no_own_key_read(t: T) -> None:
     """No line of my-pdf's own waits for the person at the terminal: keys,
-    lines and notes are read by my_term, which offers w and b."""
+    lines and notes are read by my_term, which offers w and b -- but a
+    password, typed unseen: a w or a b is a letter of it (password_typed)."""
     import ast
     tree = ast.parse(Path(os.path.realpath(__file__)).read_text(encoding="utf-8"))
-    calls = {n.func.attr if isinstance(n.func, ast.Attribute) else n.func.id: n.lineno
-             for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, (ast.Attribute, ast.Name))}
-    own = {k: v for k, v in calls.items() if k in ("setcbreak", "setraw", "input", "getpass")}
+    own = [(n.func.attr if isinstance(n.func, ast.Attribute) else n.func.id, getattr(at, "name", "")) for at in tree.body
+           for n in ast.walk(at) if isinstance(n, ast.Call) and isinstance(n.func, (ast.Attribute, ast.Name))]
+    own = [x for x in own if x[0] in ("setcbreak", "setraw", "input", "getpass") and x != ("getpass", "password_typed")]
     t.check(not own, f"reads the terminal itself: {own}")
 
 
@@ -4354,6 +4436,99 @@ def t_join_cli(t: T) -> None:
     for argv, code in (([str(a), str(a)], "094"), ([str(a), str(b), str(b)], "095"), ([str(a)], "096")):
         rc, _, errs = _in_home(t, ["--config", str(conf), "append", *argv])
         t.check(rc == 2 and f"ERROR {code}" in errs and a.read_bytes() == b"a.pdf" and b.exists(), f"{argv}: {errs!r}")
+
+
+def _locked_pdf(path: Path, password: str, *how: str) -> None:
+    """A PDF of one blank page at PATH, encrypted by the real qpdf: PASSWORD opens it ("": nobody is asked)."""
+    parts = (b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Kids[3 0 R]/Count 1>>", b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>")
+    data, at = b"%PDF-1.4\n", list[int]()
+    for k, x in enumerate(parts, 1):
+        at.append(len(data))
+        data += b"%d 0 obj\n%s\nendobj\n" % (k, x)
+    end = len(data)
+    data += b"xref\n0 4\n0000000000 65535 f \n" + b"".join(b"%010d 00000 n \n" % x for x in at)
+    path.write_bytes(data + b"trailer<</Size 4/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n" % end)
+    subprocess.run([DEFAULTS.qpdf, "--allow-weak-crypto", "--replace-input", "--encrypt", password, "own", *(how or ("256",)), "--", str(path)], check=True)
+
+
+def t_unlock(t: T) -> None:
+    """The real case, 2026-12-30: filed letters and certificates nobody could
+    read, "can my-pdf unlock those ?". Each file takes its own place without
+    its password, the locked one is in the Trash, open to no one new; a word
+    typed for one is tried on the next; a wrong one is asked again, none
+    leaves it locked and is an ERROR; one that opens is not written; a "no
+    changes" one asks nothing; the password is on no command line."""
+    s = dataclasses.replace(_stub_qpdf(t), qpdf=str(t.dir / "seen"))
+    (t.dir / "seen").write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> {str(t.dir / "calls")!r}\nexec {DEFAULTS.qpdf} "$@"\n', encoding="utf-8")
+    (t.dir / "seen").chmod(0o755)
+    word = "gr\u00fcn w\u00f6rt's"
+    a, b, c, d = (t.dir / f"{n}.pdf" for n in ("it's a", "b", "c", "d"))
+    _locked_pdf(a, word)
+    _locked_pdf(b, word, "128", "--use-aes=n")
+    _locked_pdf(c, "", "256", "--modify=none")
+    _locked_pdf(d, "another")
+    a.chmod(0o600)
+    was = {p.name: p.read_bytes() for p in (a, b, c, d)}
+    conf = t.dir / "c.conf"
+    conf.write_text(f'QPDF="{s.qpdf}"\nTRASH="{s.trash}"\n', encoding="utf-8")
+
+    def run_it(typed: str, *files: Path) -> tuple[int, str, str]:
+        stdin, sys.stdin = sys.stdin, io.StringIO(typed)
+        try:
+            return _in_home(t, ["--config", str(conf), "unlock", *map(str, files)])
+        finally:
+            sys.stdin = stdin
+    rc, out, errs = run_it(f"no\n{word}\nno\n\n", a, b, c, d, t.dir / "gone.pdf")
+    t.check(rc == 2 and out == f"{a} -> {a}  (opens without a password now; the version before to the Trash)\n"
+                               f"{b} -> {b}  (opens without a password now; the version before to the Trash)\n"
+                               f"{c} -> {c}  (may be changed now; the version before to the Trash)\n", f"rc {rc} {out!r}")
+    t.check(errs.count("not its password") == 2 and f"ERROR 111 [2]: {d}: still locked" in errs and "ERROR 020" in errs, f"{errs!r}")
+    t.check([protection(s, p) for p in (a, b, c, d)] == ["none", "none", "none", "locked"] and page_count(s, a) == 1, "opened, all but d")
+    t.check(d.read_bytes() == was["d.pdf"] and not [x for p in (a, b, c, d) for x in leftovers(p)], f"nothing left beside them: {list(t.dir.iterdir())}")
+    t.check(all((t.dir / "Trashed" / f".{p.name}.my-pdf-old-1").read_bytes() == was[p.name] for p in (a, b, c)), "the locked ones in the Trash")
+    t.check(a.stat().st_mode & 0o777 == 0o600, f"as private as it was: {a.stat().st_mode:o}")
+    said = (t.dir / "calls").read_text(encoding="utf-8") + out + errs
+    t.check("gr\u00fcn" not in said and "another" not in said, f"never shown, on no command line: {said}")
+    before = a.read_bytes()
+    rc, out, errs = run_it("", a)
+    t.check(rc == 0 and out == f"{a} -- opens without a password, nothing written\n" and a.read_bytes() == before, f"a second run: rc {rc} {out!r} {errs!r}")
+    b.write_text("a chat", encoding="utf-8")
+    t.check(run_it("x\n", b)[0] == 2 and b.read_text(encoding="utf-8") == "a chat", "no PDF: an ERROR, left as it is")
+    rc, _, errs = _in_home(t, ["--config", str(conf), "reorder", "p2a1", str(d)])
+    t.check(rc == 2 and "ERROR 110" in errs and "my-pdf unlock" in errs, f"another verb says what opens it: {errs!r}")
+    t.check(_code(lambda: draw(DEFAULTS, d, 1, 100)) == "110", "so does the viewer")
+
+
+def t_unlock_typed(t: T) -> None:
+    """At a terminal the password is asked by the file's name and not shown."""
+    pdf = t.dir / "a.pdf"
+    _locked_pdf(pdf, "secret word")
+    conf = t.dir / "c.conf"
+    conf.write_text(f'TRASH="{_stub_qpdf(t).trash}"\n', encoding="utf-8")
+    import pty
+    import select
+    pid, fd = pty.fork()
+    if not pid:
+        os.environ["HOME"] = str(t.dir)
+        os.execv(sys.executable, [sys.executable, "-B", os.path.realpath(__file__), "--config", str(conf), "unlock", str(pdf)])
+    seen = b""
+    for typed in (b"wrong one\n", b"secret word\n", b""):
+        end = time.monotonic() + 15
+        want = b"without a password now" if not typed else b"leave it locked): "
+        while want not in seen and time.monotonic() < end:
+            if select.select([fd], [], [], 0.2)[0]:
+                try:
+                    seen += os.read(fd, 4096)
+                except OSError:
+                    break
+        t.check(want in seen, f"{want!r} not in {seen!r}")
+        if typed:
+            seen = b""
+            os.write(fd, typed)
+    rc = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    os.close(fd)                                  # after it ended: a terminal closed under it is a SIGHUP
+    t.check(rc == 0 and b"secret" not in seen and protection(DEFAULTS, pdf) == "none",
+            f"right the second time, never shown: rc {rc} {seen!r}")
 
 
 def t_embed_spec(t: T) -> None:
@@ -4772,7 +4947,7 @@ TESTS: Final = (t_ctrl_c_while_starting, t_no_my_term, t_column_beside_page, t_p
                 t_exit_code_after_close, t_picture_answer_dropped, t_first_early, t_first_taken_over, t_end_unpictures,t_blurry_first_adaptive, t_embed_api, t_view_keys, t_pane_why, t_config, t_cli, t_complete, t_moves, t_reorder_cli,
                 t_changes_undo, t_leftovers, t_grid, t_overview_moves, t_overview_typing, t_cli_verbs, t_forget_stale,
                 t_rename, t_trash_cli, t_print, t_changes_rename, t_edit_line, t_view_notes, t_overview_notes, t_no_own_key_read,
-                t_split, t_split_cli, t_join_cli, t_embed_spec, t_pane_do, t_install, t_install_shared, t_install_programs, t_app_real, t_default,
+                t_split, t_split_cli, t_join_cli, t_unlock, t_unlock_typed, t_embed_spec, t_pane_do, t_install, t_install_shared, t_install_programs, t_app_real, t_default,
                 t_suite_guard, t_run_tests_titles)
 
 

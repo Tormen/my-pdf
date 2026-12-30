@@ -14,6 +14,7 @@ working, as early as possible. Standalone, and as a module other tools embed
     my-pdf rename report.pdf "2026-11 report"   # .pdf kept, same folder
     my-pdf trash report.pdf old.pdf      # to the Trash
     my-pdf print report.pdf              # Preview's print dialog
+    my-pdf unlock letter.pdf             # asks its password once; opens without it from then on
 
 - **Viewing.** In iTerm2 or ShellFish -- the terminal names itself, over ssh
   too (my-term's `my_term.py` asks it) -- my-pdf takes the whole screen, as
@@ -65,9 +66,17 @@ working, as early as possible. Standalone, and as a module other tools embed
   <PAGE>..`, `append <FILE> <OTHER>..`, `prepend <FILE> <OTHER>..` (the OTHERs
   in the order given), each one line: `report.pdf -> report p1-2.pdf, ...
   (pages 1-2, ...; the file to the Trash)`.
+- **Unlock.** `my-pdf unlock <FILE>..` writes a PDF locked by a password anew
+  without it: the password is asked at the terminal, not shown, again when it is
+  wrong, and Return alone leaves the file locked (an ERROR line; the others go
+  on). One typed for a file is tried on the next ones first. Without a terminal
+  it is read from standard input, a line a try, so a password manager can hand it
+  over. It is never kept, shown or on a command line. A PDF that opens but forbids changes
+  needs no password: the ban is lifted. The locked version goes to the Trash.
+  The viewer and the other verbs name this verb at a locked file.
 - **Nothing is lost.** A change is written whole beside the file by qpdf --
   its bookmarks and text layer kept -- then takes the file's place in one
-  rename. The version it replaced goes to the Trash (TRASH): at once from the
+  rename, readable by whom the file was. The version it replaced goes to the Trash (TRASH): at once from the
   command line, when the viewer ends from the viewer -- until then `u` takes
   the last change back, then the one before. What a run that ended early left
   beside a file (`.<name>.my-pdf-old-<n>`, `.<name>.my-pdf-new`) goes to the
