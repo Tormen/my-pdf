@@ -132,7 +132,8 @@ working, as early as possible. Standalone, and as a module other tools embed
 - **The default for PDFs**, per user: `my-pdf --default`, as you, makes
   my-pdf.app what opens your PDFs, one line naming the app before and after;
   `my-pdf --no-default` gives them back to Preview, only when my-pdf.app had
-  them. Before `--install go`, `--default` says so and changes nothing.
+  them. Before `--install go`, `--default` says so and changes nothing. macOS
+  may ask on the Mac's screen first: both wait up to 60s for the change.
 - **Config.** `my-pdf --create-config` prints the defaults: ZOOM_STEP,
   ZOOM_MAX, PAN_STEP, TEXT_MIN, PRINT_TIMEOUT, NOTE_COMMAND and the paths of MUTOOL, QPDF and TRASH.
   Searched in this order: `$MY_PDF_CONFIG`, `--config`, CONFIG_SEARCH_DIR (a key of
@@ -160,6 +161,13 @@ working, as early as possible. Standalone, and as a module other tools embed
 GPL-3.0 -- see `LICENSE`.
 
 ## Learned
+
+### 2026-12-31 08:13  #FROM:`log show` of lsd and CoreServicesUIAgent (macOS 27.0, a `my-pdf --default` that ended in ERROR 105)
+
+- `LSSetDefaultRoleHandlerForContentType` returned 0 while the old app still opened PDFs. 10 s later
+  CoreServicesUIAgent logged `sendAction:` (a control used), then lsd `setting handler for content type
+  com.adobe.pdf ... -> 0`, and the new app was set. So 0 means the request was taken, not that it is done.
+- Not in the log, inferred from it: CoreServicesUIAgent showed a dialog and somebody confirmed it.
 
 ### 2026-11-30 02:50  #FROM:/usr/bin/osacompile (macOS 27.0, a real `--install go` into a temp folder)
 

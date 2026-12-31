@@ -563,7 +563,8 @@ def _ls_get(kind: str) -> str:
 
 
 def _ls_set(kind: str, app_id: str) -> int:
-    """APP_ID opens KIND for this user from now on: LaunchServices' status, 0 when done."""
+    """Asks LaunchServices that APP_ID open KIND for this user: its status, 0
+    when it took the request -- the change itself may wait on a dialog."""
     cf, ls = _launch_services()
     t = cf.CFStringCreateWithCString(None, kind.encode(), _UTF8)
     a = cf.CFStringCreateWithCString(None, app_id.encode(), _UTF8)
@@ -594,6 +595,7 @@ class Seams:
     geteuid: Callable[[], int] = os.geteuid
     ls_get: Callable[[str], str] = _ls_get
     ls_set: Callable[[str, str], int] = _ls_set
+    ls_wait: float = 60                          # seconds a new default may take to show: a person confirms it
 
 
 SEAMS = Seams()
@@ -1707,7 +1709,8 @@ def cmd_install(s: Settings, go: bool, want: AppBuild | None = None) -> int:
 def cmd_default(on: bool) -> int:
     """`--default`: my-pdf.app opens this user's PDFs from now on (a
     double-click: an iTerm2 window); `--no-default`: Preview again, only when
-    my-pdf.app is what opens them. One line, the app before beside the one now."""
+    my-pdf.app is what opens them. One line, the app before beside the one now.
+    macOS may ask at the screen first: the change is waited for, SEAMS.ls_wait seconds."""
     if SEAMS.geteuid() == 0:
         err("107", f"--{'' if on else 'no-'}default sets YOUR PDFs' app: run it as you, not as root -- nothing changed")
     app = Path(SEAMS.apps) / APP_NAME
@@ -1725,8 +1728,19 @@ def cmd_default(on: bool) -> int:
         _tool([SEAMS.lsregister, "-f", str(app)], "105", f"{app}: lsregister")      # known to this user's LaunchServices
     rc = SEAMS.ls_set(PDF_TYPE, want)
     now = SEAMS.ls_get(PDF_TYPE)
-    if rc or now != want:
+    if rc:
         err("105", f"PDFs ({PDF_TYPE}): LaunchServices refused {want} [{rc}] -- still {now or 'none set'}")
+    if now != want:
+        phase("waiting for macOS to change what opens your PDFs")
+        OUT.note(f" >>> macOS may ask on this Mac's screen whether to change the app for PDFs: confirm it there"
+                 f" (waiting up to {SEAMS.ls_wait:g}s)")
+        until = time.monotonic() + SEAMS.ls_wait
+        while now != want and time.monotonic() < until:
+            time.sleep(0.1)
+            now = SEAMS.ls_get(PDF_TYPE)
+    if now != want:
+        err("113", f"PDFs ({PDF_TYPE}): still {now or 'none set'} after {SEAMS.ls_wait:g}s -- LaunchServices took {want} [{rc}],"
+                   f" the change was not confirmed on this Mac's screen; confirm it there or run this again")
     OUT.result(f"PDFs ({PDF_TYPE}): {before or 'none set'} -> {now}")
     return 0
 
@@ -4846,8 +4860,11 @@ def t_default(t: T) -> None:
     while another app opens PDFs changes nothing; the app not installed an
     ERROR; else lsregister, then the app opens PDFs -- one line, before ->
     now; again: already; --no-default: Preview again; LaunchServices
-    refusing: an ERROR naming its status."""
-    old = SEAMS.apps, SEAMS.lsregister, SEAMS.geteuid, SEAMS.ls_get, SEAMS.ls_set
+    refusing: an ERROR naming its status. Its 0 comes before the change
+    (macOS 27, a real run: PDFelement still read back, my-pdf.app set 10 s
+    later, once a dialog was confirmed): the change is waited for, said in one
+    note; none by the limit: an ERROR that does not call it refused."""
+    old = SEAMS.apps, SEAMS.lsregister, SEAMS.geteuid, SEAMS.ls_get, SEAMS.ls_set, SEAMS.ls_wait
     handler = [PREVIEW_ID]
     status = [0]
     sets: list[str] = []
@@ -4878,8 +4895,29 @@ def t_default(t: T) -> None:
         t.check(_said(lambda: cmd_default(False)) == f"PDFs ({PDF_TYPE}): {APP_ID} -> {PREVIEW_ID}\n", "--no-default")
         status[0] = -54
         t.check(_code(lambda: cmd_default(True)) == "105" and handler[0] == PREVIEW_ID, "refused: 105")
+        other, late = "com.wondershare.PDFelement", [0]
+
+        def ls_get(_kind: str) -> str:           # the change shows only once LATE more reads named the old app
+            if handler[0] == other or not late[0]:
+                return handler[0]
+            late[0] -= 1
+            return other
+        status[0], handler[0], late[0], SEAMS.ls_get = 0, other, 3, ls_get
+        notes = io.StringIO()
+        with contextlib.redirect_stderr(notes):
+            out = _said(lambda: cmd_default(True))
+        t.check(out == f"PDFs ({PDF_TYPE}): {other} -> {APP_ID}\n" and notes.getvalue().count("\n") == 1
+                and "confirm it there" in notes.getvalue(), f"set late: {out!r} {notes.getvalue()!r}")
+        handler[0], late[0], SEAMS.ls_wait = other, 10 ** 9, 0.3
+        said = ""
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                cmd_default(True)
+        except PdfError as e:
+            said = f"{e.code} {e}"
+        t.check(said.startswith("113 ") and "refused" not in said and f"still {other}" in said, f"never set: {said!r}")
     finally:
-        SEAMS.apps, SEAMS.lsregister, SEAMS.geteuid, SEAMS.ls_get, SEAMS.ls_set = old
+        SEAMS.apps, SEAMS.lsregister, SEAMS.geteuid, SEAMS.ls_get, SEAMS.ls_set, SEAMS.ls_wait = old
 
 
 def t_suite_guard(t: T) -> None:
