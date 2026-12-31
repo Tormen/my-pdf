@@ -2439,7 +2439,8 @@ def overview(pane: Pane, pdf: Path, fd: int, changes: Changes) -> None:
     fit, the keys below them (my_term's Prompt). `p` starts a move, an edit
     line; Enter does it -- the file written in the new order, the overview
     drawn again numbered anew, the old version kept for `u`. `w` writes a
-    note and asks again, `b` one and goes back; Esc, Enter or q goes back.
+    note and asks again, `b` (send [b]ack) writes one and goes back; Esc,
+    Enter or q goes back.
     The screen is cleared only when what it shows changes (another set of
     pages, a new order, a new size, a note's editor gone); a key typed
     rewrites the move line, a drawing that arrives draws its own page."""
@@ -2719,8 +2720,9 @@ VIEWER KEYS  PageDown PageUp  the next / previous page (Fn+Down, Fn+Up)
              u                take back the last change -- a reorder, a rename,
                               a split, an append or prepend
              w                write a note about the page (Ctrl+S saves it), then
-                              go on; b: the same, and the viewer ends (from the
-                              grid: back). Said at the end, sent by NOTE_COMMAND
+                              go on. Said at the end, sent by NOTE_COMMAND
+             b                send [b]ack: a note as with w, then the viewer ends
+                              (from the grid: back to the viewer)
              q                quit
   The first picture of a page is a quick blurry one only while the sharp one
   is not ready; the pages beside it are drawn behind the one shown. Inside
@@ -4024,6 +4026,15 @@ def _until(done: Callable[[], bool]) -> None:
         time.sleep(0.05)
 
 
+def _house_key(key: str) -> str:
+    """KEY as my_term draws it with its house label, '[w]rite': the label's words are my_term's to choose."""
+    my_term_file()
+    import my_term
+    line = io.StringIO()
+    my_term.Prompt((key,), stdout=line).draw()
+    return line.getvalue().removesuffix(": ")
+
+
 def _overview(pane: Pane, pdf: Path, ch: Changes, keys: Callable[[Callable[[bytes], None], io.StringIO], None]) -> str:
     """The overview, KEYS run beside it: given what types, and the screen so far -- all it drew."""
     import threading as th
@@ -4062,7 +4073,7 @@ def t_overview_moves(t: T) -> None:
     drawn = _overview(pane, pdf, Changes(s), keys)
     t.check(seen == [b"NEW 3,1-2", b"FIRST"], f"written, then taken back: {seen}")
     t.check("move: " in drawn and "u takes it back" in drawn, f"the overview drawn: {drawn[-300:]!r}")
-    t.check("[p]9a5, p8b3, p9-11a5: move [u]ndo [w]rite [b]ack" in drawn, f"its keys: {drawn[:600]!r}")
+    t.check(f"[p]9a5, p8b3, p9-11a5: move [u]ndo [w]rite {_house_key('b')} [" in drawn, f"its keys: {drawn[:600]!r}")
     small = [m for m in _PICTURE.findall(drawn) if int(m[1]) < 39]
     t.check(bool(small) and int(small[0][4]) == 40 - 2 - 1, f"a page of the first row drawn from the key line, row 38: {small[:2]}")
 
@@ -4574,7 +4585,7 @@ def t_view_keys(t: T) -> None:
     line = io.StringIO()
     pane.key_prompt(line, 200).draw()
     want = ("[\u21df \u21de] page [\u2191 \u2193 \u2192 \u2190] pan [+ = - 0] zoom [g]rid [r]ename [T]rash [x] split here "
-            "[a]ppend [p]repend [P]rint [u]ndo [w]rite [b]ack [q]uit: ")
+            f"[a]ppend [p]repend [P]rint [u]ndo [w]rite {_house_key('b')} [q]uit: ")
     t.check(line.getvalue() == want, f"{line.getvalue()!r}")
     keys = {}
     for sign in ("\u21df", "\u21de", "\u2191", "\u2193", "\u2192", "\u2190", "+", "g", "u", "q"):

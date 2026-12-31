@@ -41,10 +41,11 @@ working, as early as possible. Standalone, and as a module other tools embed
   moves and the file in any order; `my-pdf <FILE> reorder <MOVE>..` too) and
   says the new order in one line.
 - **Notes.** `w` in the viewer or the overview opens an editor for a note about
-  the page (Ctrl+S saves it, Ctrl+C throws it away), then you go on; `b` is the
-  same, and the viewer ends (the overview: back to the viewer) -- unless nothing
-  was written. Each note is said when the viewer ends, with the file and the page,
-  and handed at once to NOTE_COMMAND as its last argument, e.g.
+  the page (Ctrl+S saves it, Ctrl+C throws it away), then you go on; `b`,
+  send [b]ack, is the same, and the viewer ends (the overview: back to the
+  viewer) -- unless nothing was written. Each note is said when the viewer ends,
+  with the file and the page, and handed at once to NOTE_COMMAND as its last
+  argument, e.g.
   `NOTE_COMMAND="my-notes add"` runs `my-notes add "/path/bill.pdf, page 2: too
   dark"`; one that fails is said with its exit status. No NOTE_COMMAND: only said.
 - **Rename, trash, print.** In the viewer `r` renames on an edit line (Tab
